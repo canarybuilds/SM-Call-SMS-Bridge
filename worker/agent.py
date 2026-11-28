@@ -1,0 +1,275 @@
+"""
+Steelmoth Voice Bridge — CPU-Only LiveKit Voice Agent Worker (0 MB VRAM).
+
+Joins LiveKit SIP call rooms (`call-*` outbound, `inbound-*` inbound), connects:
+  - VAD: Silero VAD (CPU)
+  - STT: Local Faster-Whisper OpenAI-compatible server (`STT_URL`)
+  - LLM: Swappable OpenAI-compatible endpoint (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`)
+  - TTS: Pluggable `TTS_PROVIDER=kokoro | fish | openai` (`TTS_URL` / `FISH_API_URL`)
+
+Streams live `agent` and `callee` transcript turns and call lifecycle transitions back to
+`bridge-api` (`/internal/events` and `/internal/inbound`), which signs and forwards them
+to Steelmoth over HMAC-SHA256 webhooks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from typing import Any
+
+import httpx
+from livekit.agents import AutoSubscribe, JobContext, WorkerOptions, cli
+from livekit.agents.voice import Agent, AgentSession
+from livekit.plugins import openai as lk_openai
+from livekit.plugins import silero
+
+logging.basicConfig(level=logging.INFO, format="[voice-worker] %(levelname)s %(message)s")
+log = logging.getLogger("steelmoth-voice-worker")
+
+BRIDGE_PORT = int(os.environ.get("BRIDGE_PORT", "8090"))
+BRIDGE_INTERNAL_URL = os.environ.get("BRIDGE_INTERNAL_URL", f"http://127.0.0.1:{BRIDGE_PORT}")
+BRIDGE_INTERNAL_SECRET = (
+    os.environ.get("BRIDGE_INTERNAL_SECRET") or os.environ.get("BRIDGE_SHARED_SECRET") or ""
+).strip()
+
+STT_URL = os.environ.get("STT_URL", "http://127.0.0.1:8000/v1/audio/transcriptions").strip()
+STT_MODEL = os.environ.get("STT_MODEL", "Systran/faster-whisper-small").strip()
+STT_API_KEY = os.environ.get("STT_API_KEY", "not-needed").strip()
+
+TTS_PROVIDER = os.environ.get("TTS_PROVIDER", "kokoro").strip().lower()
+TTS_URL = os.environ.get("TTS_URL", "http://127.0.0.1:8880/v1/audio/speech").strip()
+TTS_MODEL = os.environ.get("TTS_MODEL", "kokoro").strip()
+TTS_VOICE = os.environ.get("TTS_VOICE", "af_heart").strip()
+TTS_API_KEY = os.environ.get("TTS_API_KEY", "not-needed").strip()
+FISH_API_URL = os.environ.get("FISH_API_URL", "https://api.fish.audio/v1/tts").strip()
+FISH_API_KEY = os.environ.get("FISH_API_KEY", "").strip()
+FISH_REFERENCE_ID = os.environ.get("FISH_REFERENCE_ID", "").strip()
+
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").strip()
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()
+LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini").strip()
+
+
+def _base_v1(url: str) -> str:
+    """Convert an OpenAI-compatible endpoint URL (.../v1/audio/...) into its .../v1 base URL."""
+    clean = url.rstrip("/")
+    for suffix in ("/audio/transcriptions", "/audio/speech", "/chat/completions"):
+        if clean.endswith(suffix):
+            return clean[: -len(suffix)]
+    return clean
+
+
+def build_stt() -> lk_openai.STT:
+    return lk_openai.STT(
+        model=STT_MODEL,
+        base_url=_base_v1(STT_URL),
+        api_key=STT_API_KEY or "not-needed",
+    )
+
+
+def build_llm(model_override: str | None = None) -> lk_openai.LLM:
+    return lk_openai.LLM(
+        model=(model_override or LLM_MODEL),
+        base_url=_base_v1(LLM_BASE_URL),
+        api_key=LLM_API_KEY or "not-needed",
+    )
+
+
+def build_tts() -> lk_openai.TTS:
+    """Pluggable OpenAI-compatible TTS: local CPU Kokoro (default), Fish Audio, or OpenAI."""
+    if TTS_PROVIDER == "fish":
+        return lk_openai.TTS(
+            model=FISH_REFERENCE_ID or "speech-1.6",
+            voice=FISH_REFERENCE_ID or TTS_VOICE,
+            base_url=_base_v1(FISH_API_URL),
+            api_key=FISH_API_KEY or TTS_API_KEY or "not-needed",
+        )
+    if TTS_PROVIDER == "openai":
+        return lk_openai.TTS(
+            model=TTS_MODEL if TTS_MODEL != "kokoro" else "gpt-4o-mini-tts",
+            voice=TTS_VOICE if TTS_VOICE != "af_heart" else "alloy",
+            api_key=TTS_API_KEY or LLM_API_KEY,
+        )
+    # Default: local CPU Kokoro ONNX (0 MB VRAM)
+    return lk_openai.TTS(
+        model=TTS_MODEL or "kokoro",
+        voice=TTS_VOICE or "af_heart",
+        base_url=_base_v1(TTS_URL),
+        api_key=TTS_API_KEY or "not-needed",
+    )
+
+
+async def post_internal(path: str, payload: dict[str, Any]) -> None:
+    headers = {"Content-Type": "application/json"}
+    if BRIDGE_INTERNAL_SECRET:
+        headers["Authorization"] = f"Bearer {BRIDGE_INTERNAL_SECRET}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await client.post(f"{BRIDGE_INTERNAL_URL.rstrip('/')}{path}", json=payload, headers=headers)
+    except Exception as exc:
+        log.warning("internal callback %s failed: %s", path, exc)
+
+
+async def entrypoint(ctx: JobContext) -> None:
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    raw_meta = ctx.room.metadata or "{}"
+    try:
+        meta = json.loads(raw_meta)
+    except Exception:
+        meta = {}
+
+    is_inbound = ctx.room.name.startswith("inbound-") or meta.get("direction") == "inbound"
+    provider_call_id = str(meta.get("providerCallId") or ctx.room.name)
+    instructions = str(
+        meta.get("instructions")
+        or (
+            "You are a concise AI assistant answering an inbound phone call. "
+            "Greet the caller politely, ask for their 6 to 8 digit owner PIN if they are the owner, "
+            "or take a brief message."
+            if is_inbound
+            else "You are an AI assistant placing a brief, polite phone call on behalf of your user."
+        )
+    )
+    voice_model = meta.get("voiceModel")
+
+    if not is_inbound:
+        await post_internal("/internal/events", {"providerCallId": provider_call_id, "status": "in_progress"})
+
+    collected_lines: list[dict[str, Any]] = []
+    dtmf_digits: list[str] = []
+    caller_from_holder: list[str] = [""]
+
+    def _capture_caller(participant: Any) -> None:
+        if caller_from_holder[0]:
+            return
+        attrs = getattr(participant, "attributes", {}) or {}
+        phone = attrs.get("sip.phoneNumber", "") or getattr(participant, "identity", "") or ""
+        if phone:
+            caller_from_holder[0] = str(phone)
+
+    for p in ctx.room.remote_participants.values():
+        _capture_caller(p)
+
+    @ctx.room.on("participant_connected")
+    def _on_join(participant: Any) -> None:
+        _capture_caller(participant)
+
+    @ctx.room.on("sip_dtmf_received")
+    def _on_sip_dtmf(pkt: Any) -> None:
+        digit = getattr(pkt, "digit", "") or ""
+        if digit:
+            dtmf_digits.append(str(digit))
+
+    DTMF_CODES = {
+        "0": 0, "1": 1, "2": 2, "3": 3, "4": 4,
+        "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
+        "*": 10, "#": 11,
+    }
+
+    async def _publish_dtmf_sequence(digits: str) -> None:
+        for ch in digits:
+            if ch in ("w", "W"):
+                await asyncio.sleep(0.5)
+                continue
+            code = DTMF_CODES.get(ch)
+            if code is None:
+                continue
+            try:
+                await ctx.room.local_participant.publish_dtmf(code=code, digit=ch)
+                await asyncio.sleep(0.18)
+            except Exception as exc:
+                log.warning("publish_dtmf(%s) failed: %s", ch, exc)
+                break
+
+    @ctx.room.on("data_received")
+    def _on_data(pkt: Any) -> None:
+        if getattr(pkt, "topic", "") != "steelmoth.dtmf":
+            return
+        try:
+            raw = getattr(pkt, "data", b"")
+            payload = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+            digits = str(payload.get("digits") or "").strip()
+            if digits:
+                asyncio.create_task(_publish_dtmf_sequence(digits))
+        except Exception as exc:
+            log.warning("Failed to handle steelmoth.dtmf payload: %s", exc)
+
+    session = AgentSession(
+        vad=silero.VAD.load(),
+        stt=build_stt(),
+        llm=build_llm(voice_model),
+        tts=build_tts(),
+    )
+
+    @session.on("conversation_item_added")
+    def _on_item(ev: Any) -> None:
+        item = getattr(ev, "item", None)
+        if not item:
+            return
+        role = "agent" if getattr(item, "role", "") == "assistant" else "callee"
+        text = getattr(item, "text_content", "") or ""
+        if not text.strip():
+            return
+        line = {"role": role, "text": text.strip(), "at": int(time.time() * 1000)}
+        collected_lines.append(line)
+        if not is_inbound:
+            asyncio.create_task(
+                post_internal(
+                    "/internal/events",
+                    {"providerCallId": provider_call_id, "transcript": [line]},
+                )
+            )
+
+    done_evt = asyncio.Event()
+
+    @ctx.room.on("participant_disconnected")
+    def _on_leave(participant: Any) -> None:
+        _capture_caller(participant)
+        done_evt.set()
+
+    await session.start(
+        room=ctx.room,
+        agent=Agent(instructions=instructions),
+    )
+
+    if is_inbound:
+        await session.generate_reply(
+            instructions="Greet the caller concisely and ask how you can help (or for their owner PIN)."
+        )
+    else:
+        await session.generate_reply(
+            instructions="Start the call now following your system instructions with a clear upfront AI disclosure."
+        )
+
+    max_seconds = max(30, min(1800, int(meta.get("maxMinutes") or 5) * 60))
+    try:
+        await asyncio.wait_for(done_evt.wait(), timeout=max_seconds)
+    except asyncio.TimeoutError:
+        log.info("Call %s reached max duration (%ss)", provider_call_id, max_seconds)
+
+    if is_inbound:
+        caller_msgs = " ".join(l["text"] for l in collected_lines if l["role"] == "callee").strip()
+        for p in ctx.room.remote_participants.values():
+            _capture_caller(p)
+        caller_from = caller_from_holder[0]
+        pin_str = "".join(d for d in dtmf_digits if d.isdigit())
+        await post_internal(
+            "/internal/inbound",
+            {
+                "providerCallId": provider_call_id,
+                "from": caller_from,
+                "to": os.environ.get("SIP_FROM_NUMBER", ""),
+                **({"dtmfPin": pin_str} if pin_str else {}),
+                **({"message": caller_msgs} if caller_msgs else {}),
+            },
+        )
+    else:
+        await post_internal("/internal/events", {"providerCallId": provider_call_id, "status": "completed"})
+
+
+if __name__ == "__main__":
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))

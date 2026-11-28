@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+config/livekit.yaml
+config/sip.yaml
+node_modules/
+bridge/node_modules/
+bridge/dist/
+worker/__pycache__/
+*.pyc
+.DS_Store

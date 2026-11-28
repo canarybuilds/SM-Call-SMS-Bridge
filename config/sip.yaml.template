@@ -1,0 +1,10 @@
+api_key: __LIVEKIT_API_KEY__
+api_secret: __LIVEKIT_API_SECRET__
+ws_url: __LIVEKIT_URL__
+redis:
+  address: __REDIS_ADDRESS__
+sip_port: 5060
+rtp_port: 10000-20000
+use_external_ip: true
+logging:
+  level: info

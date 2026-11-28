@@ -1,0 +1,14 @@
+port: 7880
+bind_addresses:
+  - 127.0.0.1
+rtc:
+  port_range_start: 50000
+  port_range_end: 50100
+  tcp_port: 7881
+  use_external_ip: false
+redis:
+  address: __REDIS_ADDRESS__
+keys:
+  __LIVEKIT_API_KEY__: __LIVEKIT_API_SECRET__
+logging:
+  level: info
