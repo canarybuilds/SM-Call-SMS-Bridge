@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import {
   BRIDGE_VERSION,
+  formatSipDialNumber,
   isLlmReady,
   normalizeE164,
   normalizeTtsProvider,
@@ -396,13 +397,21 @@ export function createBridgeServer(opts: {
           dtmfSequence: p.dtmfSequence,
         });
 
+        const dialTarget = formatSipDialNumber(
+          p.to,
+          config.defaultCountryCode,
+          runtime.sipDialFormat || 'auto',
+          runtime.sipAddress,
+          runtime.sipAuthUser,
+        );
+
         await telephony.createRoom(roomName, metadata, 120);
         try {
           await telephony.dialSipParticipant({
             roomName,
             participantIdentity,
             participantName: p.toName || p.to,
-            callTo: p.to,
+            callTo: dialTarget.primary,
             dtmf: p.dtmfSequence,
           });
         } catch (err) {
@@ -431,7 +440,33 @@ export function createBridgeServer(opts: {
         }, p.maxMinutes * 60_000 + 15_000);
         calls.set(providerCallId, rec);
 
-        console.log(`[steelmoth-voice-bridge] dial ${providerCallId} -> ${p.to} (room=${roomName})`);
+        // If the carrier immediately rejects the primary number format (e.g. 404 on E.164 vs national),
+        // retry once with the alternate format inside the same room so both domestic & wholesale trunks work.
+        if (dialTarget.fallback && dialTarget.fallback !== dialTarget.primary && telephony.listParticipants) {
+          const fallbackNum = dialTarget.fallback;
+          const retryTimer = setTimeout(async () => {
+            if (FINAL_STATUSES.has(rec.status) || rec.status === 'ringing' || rec.status === 'in_progress') return;
+            try {
+              const parts = await telephony.listParticipants!(roomName);
+              const sipStillPresent = parts.some((pt) => pt.identity === rec.participantIdentity);
+              if (!sipStillPresent) {
+                const altIdentity = `${participantIdentity}-alt`;
+                console.log(`[steelmoth-voice-bridge] retrying ${providerCallId} with alternate dial format -> ${fallbackNum}`);
+                await telephony.dialSipParticipant({
+                  roomName,
+                  participantIdentity: altIdentity,
+                  participantName: p.toName || p.to,
+                  callTo: fallbackNum,
+                  dtmf: p.dtmfSequence,
+                });
+                rec.participantIdentity = altIdentity;
+              }
+            } catch { /* non-fatal */ }
+          }, 1600);
+          retryTimer.unref?.();
+        }
+
+        console.log(`[steelmoth-voice-bridge] dial ${providerCallId} -> ${dialTarget.primary} (e164=${p.to}, room=${roomName})`);
         sendJson(res, 200, { providerCallId, status: 'queued' });
         return;
       }

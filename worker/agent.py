@@ -289,6 +289,21 @@ async def entrypoint(ctx: JobContext) -> None:
     @ctx.room.on("participant_disconnected")
     def _on_leave(participant: Any) -> None:
         _inspect_sip_attrs(participant)
+        # Allow brief grace window in case bridge-api retries with an alternate dial format (-alt)
+        if not sip_state["answered"] and not str(getattr(participant, "identity", "")).endswith("-alt"):
+            async def _check_after_grace() -> None:
+                await asyncio.sleep(2.4)
+                if not sip_state["answered"] and not any(
+                    str(getattr(p, "identity", "")).startswith("callee-")
+                    for p in ctx.room.remote_participants.values()
+                ):
+                    done_evt.set()
+            asyncio.create_task(_check_after_grace())
+            return
+        done_evt.set()
+
+    @ctx.room.on("disconnected")
+    def _on_room_disconnected(*_args: Any) -> None:
         done_evt.set()
 
     await session.start(
@@ -302,6 +317,13 @@ async def entrypoint(ctx: JobContext) -> None:
         )
     else:
         # Wait for the SIP callee to actually answer (or fail/reject) before speaking.
+        # Also detect fast pre-connect SIP rejections (when callee already left before worker joined).
+        async def _guard_empty_room() -> None:
+            await asyncio.sleep(5.0)
+            if not sip_state["answered"] and not ctx.room.remote_participants:
+                done_evt.set()
+
+        empty_guard = asyncio.create_task(_guard_empty_room())
         wait_answer = asyncio.create_task(answered_evt.wait())
         wait_done = asyncio.create_task(done_evt.wait())
         try:
@@ -315,6 +337,8 @@ async def entrypoint(ctx: JobContext) -> None:
         except Exception:
             wait_answer.cancel()
             wait_done.cancel()
+        finally:
+            empty_guard.cancel()
 
         if not sip_state["answered"]:
             code = sip_state["code"]

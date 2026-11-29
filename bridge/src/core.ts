@@ -5,14 +5,19 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-export const BRIDGE_VERSION = '0.2.2';
+export const BRIDGE_VERSION = '0.2.3';
 export const TRUNK_SCHEMA_VERSION = 3;
 export const EMERGENCY_NUMBERS = new Set(['000', '112', '911', '999', '106', '111', '110', '119']);
 const DTMF_RE = /^[0-9*#wW]{1,24}$/;
 const LONG_DIGIT_RUN_RE = /\d{13,}/;
+const TRUNK_ZERO_COUNTRY_CODES = new Set([
+  '+61', '+44', '+64', '+49', '+33', '+31', '+32', '+41', '+43', '+46', '+47', '+48', '+81', '+82', '+353', '+27', '+91',
+]);
+const E164_WHOLESALE_CARRIER_RE = /(?:^|\.)(?:telnyx|twilio|plivo|vonage|nexmo|bandwidth|signalwire)\.com$/i;
 
 export type CallStatus = 'queued' | 'ringing' | 'in_progress' | 'completed' | 'busy' | 'no_answer' | 'cancelled' | 'failed';
 export type SipTransport = 'udp' | 'tcp' | 'tls' | 'auto';
+export type SipDialFormat = 'auto' | 'e164' | 'national' | 'digits';
 export type TtsProvider = 'kokoro' | 'fish' | 'openai';
 
 export interface RuntimeBridgeSettings {
@@ -21,6 +26,7 @@ export interface RuntimeBridgeSettings {
   sipAuthPassword: string;
   sipFromNumber: string;
   sipTransport: SipTransport;
+  sipDialFormat?: SipDialFormat;
   defaultCountryCode: string;
   steelmothUrl: string;
   llmBaseUrl: string;
@@ -41,6 +47,7 @@ export interface SanitizedBridgeSettings {
   sipAuthUser: string;
   sipFromNumber: string;
   sipTransport: SipTransport;
+  sipDialFormat?: SipDialFormat;
   defaultCountryCode: string;
   steelmothUrl: string;
   llmBaseUrl: string;
@@ -236,6 +243,52 @@ export function mintLiveKitJwt(
 export function buildSipTransferUri(toE164: string, sipAddress: string): string {
   const host = String(sipAddress || '').trim().replace(/^sips?:/i, '').split('/')[0];
   return host ? `sip:${toE164}@${host}` : `tel:${toE164}`;
+}
+
+export function normalizeSipDialFormat(raw: unknown, fallback: SipDialFormat = 'auto'): SipDialFormat {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'auto' || s === 'e164' || s === 'national' || s === 'digits') return s;
+  return fallback;
+}
+
+/**
+ * Format an E.164 destination number for SIP INVITE routing and compute a fallback format.
+ * Domestic subscriber SIP lines in trunk-0 countries (e.g. Australia +61 -> 04xxxxxxxx)
+ * often reject E.164 with 404 Not Found unless dialed in national format, while wholesale
+ * E.164 trunks (Telnyx/Twilio) expect E.164.
+ */
+export function formatSipDialNumber(
+  e164: string,
+  defaultCountryCode = '+1',
+  format: SipDialFormat = 'auto',
+  sipAddress = '',
+  authUser = '',
+): { primary: string; fallback: string | null } {
+  const ccRaw = String(defaultCountryCode || '+1').trim();
+  const cc = ccRaw.startsWith('+') ? ccRaw : `+${ccRaw}`;
+  let national: string | null = null;
+  if (e164.startsWith(cc) && TRUNK_ZERO_COUNTRY_CODES.has(cc)) {
+    national = `0${e164.slice(cc.length)}`;
+  } else if (cc === '+1' && e164.startsWith('+1') && e164.length === 12) {
+    national = e164.slice(1);
+  }
+  const digits = e164.replace(/^\+/, '');
+  const hostOnly = String(sipAddress || '').trim().replace(/^sips?:/i, '').split('/')[0].split(':')[0];
+
+  if (format === 'national' && national) return { primary: national, fallback: e164 };
+  if (format === 'digits') return { primary: digits, fallback: e164 };
+  if (format === 'e164') return { primary: e164, fallback: national };
+
+  // auto: prefer national format for domestic calls on subscriber-auth trunk-0 carriers
+  if (
+    national &&
+    TRUNK_ZERO_COUNTRY_CODES.has(cc) &&
+    authUser.trim() &&
+    !E164_WHOLESALE_CARRIER_RE.test(hostOnly)
+  ) {
+    return { primary: national, fallback: e164 };
+  }
+  return { primary: e164, fallback: national };
 }
 
 function last4(secret: string): string | null {

@@ -34,6 +34,7 @@ export interface LiveKitTelephony {
   }): Promise<{ sipCallId: string }>;
   transferSipParticipant(roomName: string, participantIdentity: string, toE164: string): Promise<void>;
   sendRoomData(roomName: string, topic: string, payload: Record<string, unknown>): Promise<void>;
+  listParticipants?(roomName: string): Promise<Array<{ identity?: string; state?: string; attributes?: Record<string, string> }>>;
   syncSipTrunks?(opts: SyncSipTrunksInput): Promise<{ outboundTrunkId: string; inboundTrunkId?: string }>;
 }
 
@@ -172,6 +173,18 @@ export class LiveKitTwirpClient implements LiveKitTelephony {
       },
       { video: { roomAdmin: true, room: roomName } },
     );
+  }
+
+  async listParticipants(
+    roomName: string,
+  ): Promise<Array<{ identity?: string; state?: string; attributes?: Record<string, string> }>> {
+    const res = await this.rpc<{ participants?: Array<{ identity?: string; state?: string; attributes?: Record<string, string> }> }>(
+      'livekit.RoomService',
+      'ListParticipants',
+      { room: roomName },
+      { video: { roomAdmin: true, room: roomName } },
+    );
+    return res.participants || [];
   }
 
   /**

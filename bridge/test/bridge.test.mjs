@@ -6,6 +6,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   buildSipTransferUri,
+  formatSipDialNumber,
   mintLiveKitJwt,
   normalizeE164,
   signSteelmothWebhook,
@@ -32,6 +33,20 @@ describe('steelmoth-voice-bridge core protocol & safety', () => {
       assert.equal(res.ok, false, `expected ${emergency} to be refused`);
       assert.match(res.error, /emergency/i);
     }
+
+    // National dial formatting for subscriber trunk-0 carriers vs wholesale E.164 trunks
+    assert.deepEqual(formatSipDialNumber('+61412345678', '+61', 'auto', 'sip.au-carrier.example', 'acct123'), {
+      primary: '0412345678',
+      fallback: '+61412345678',
+    });
+    assert.deepEqual(formatSipDialNumber('+61412345678', '+61', 'auto', 'sip.telnyx.com', 'acct123'), {
+      primary: '+61412345678',
+      fallback: '0412345678',
+    });
+    assert.deepEqual(formatSipDialNumber('+442079460958', '+61', 'auto', 'sip.au-carrier.example', 'acct123'), {
+      primary: '+442079460958',
+      fallback: null,
+    });
   });
 
   it('validates DTMF tones and blocks >=13 consecutive digits (card/account anti-exfiltration)', () => {
