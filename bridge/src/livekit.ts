@@ -199,21 +199,47 @@ export class LiveKitTwirpClient implements LiveKitTelephony {
       }
     }
 
-    const createdOut = await this.rpc<{ sip_trunk_id?: string; sipTrunkId?: string }>(
-      'livekit.SIP',
-      'CreateSIPOutboundTrunk',
-      {
-        trunk: {
-          name: 'steelmoth-outbound',
-          address,
-          transport,
-          numbers: [fromNumber],
-          ...(authUser ? { auth_username: authUser } : {}),
-          ...(authPass ? { auth_password: authPass } : {}),
-        },
-      },
-      { sip: { admin: true } },
+    const sipHost = address.replace(/^sips?:/i, '').split('/')[0].split(':')[0].trim();
+    const isDomainHost = Boolean(
+      sipHost && !/^\d{1,3}(\.\d{1,3}){3}$/.test(sipHost) && !sipHost.startsWith('[') && !sipHost.includes(':'),
     );
+    // When SIP username auth is configured, put `authUser` first in `numbers` so LiveKit sends
+    // `From: <sip:<authUser>@<from_host>>` (required by registrar-based SIP providers like Leaptel,
+    // Crazytel, VoIP.ms, Sipgate, and FreePBX to pass SIP Digest 401 authentication).
+    const outboundNumbers = authUser && authUser !== fromNumber ? [authUser, fromNumber] : [fromNumber];
+
+    const trunkPayload: Record<string, unknown> = {
+      name: 'steelmoth-outbound',
+      address,
+      transport,
+      numbers: outboundNumbers,
+      ...(authUser ? { auth_username: authUser } : {}),
+      ...(authPass ? { auth_password: authPass } : {}),
+      ...(isDomainHost ? { from_host: sipHost } : {}),
+    };
+
+    let createdOut: { sip_trunk_id?: string; sipTrunkId?: string };
+    try {
+      createdOut = await this.rpc<{ sip_trunk_id?: string; sipTrunkId?: string }>(
+        'livekit.SIP',
+        'CreateSIPOutboundTrunk',
+        { trunk: trunkPayload },
+        { sip: { admin: true } },
+      );
+    } catch (err) {
+      // Fallback for older LiveKit server builds that do not yet recognize `from_host`
+      if (isDomainHost && err instanceof Error && /HTTP 400|unknown field/i.test(err.message)) {
+        const { from_host: _drop, ...fallbackTrunk } = trunkPayload;
+        createdOut = await this.rpc<{ sip_trunk_id?: string; sipTrunkId?: string }>(
+          'livekit.SIP',
+          'CreateSIPOutboundTrunk',
+          { trunk: fallbackTrunk },
+          { sip: { admin: true } },
+        );
+      } else {
+        throw err;
+      }
+    }
     const outboundTrunkId = createdOut.sip_trunk_id || createdOut.sipTrunkId || '';
     if (!outboundTrunkId) {
       throw new Error('LiveKit CreateSIPOutboundTrunk did not return a sip_trunk_id.');

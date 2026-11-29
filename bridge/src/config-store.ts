@@ -70,6 +70,7 @@ export class FileRuntimeConfigStore implements RuntimeConfigStore {
         fishApiKey: pick('fishApiKey', base.fishApiKey),
         fishReferenceId: pick('fishReferenceId', base.fishReferenceId),
         sipTrunkId: pick('sipTrunkId', base.sipTrunkId),
+        ...(typeof raw.trunkSchemaVersion === 'number' ? { trunkSchemaVersion: raw.trunkSchemaVersion } : {}),
         ...(typeof raw.updatedAt === 'number' ? { updatedAt: raw.updatedAt } : {}),
       };
     } catch {

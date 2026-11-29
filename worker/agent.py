@@ -163,27 +163,61 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     voice_model = meta.get("voiceModel")
 
-    if not is_inbound:
-        await post_internal("/internal/events", {"providerCallId": provider_call_id, "status": "in_progress"})
-
     collected_lines: list[dict[str, Any]] = []
     dtmf_digits: list[str] = []
     caller_from_holder: list[str] = [""]
+    answered_evt = asyncio.Event()
+    done_evt = asyncio.Event()
+    sip_state: dict[str, Any] = {
+        "status": "",
+        "code": "",
+        "desc": "",
+        "answered": False,
+        "ringing_sent": False,
+        "in_progress_sent": False,
+    }
 
-    def _capture_caller(participant: Any) -> None:
-        if caller_from_holder[0]:
-            return
+    def _inspect_sip_attrs(participant: Any) -> None:
         attrs = getattr(participant, "attributes", {}) or {}
         phone = attrs.get("sip.phoneNumber", "") or getattr(participant, "identity", "") or ""
-        if phone:
+        if phone and not caller_from_holder[0]:
             caller_from_holder[0] = str(phone)
+        call_status = str(attrs.get("sip.callStatus") or "").strip().lower()
+        call_code = str(attrs.get("sip.callStatusCode") or "").strip()
+        call_desc = str(attrs.get("sip.callStatusDesc") or "").strip()
+        if call_code:
+            sip_state["code"] = call_code
+        if call_desc:
+            sip_state["desc"] = call_desc
+        if call_status:
+            sip_state["status"] = call_status
+            if not is_inbound:
+                if call_status == "ringing" and not sip_state["ringing_sent"]:
+                    sip_state["ringing_sent"] = True
+                    asyncio.create_task(
+                        post_internal("/internal/events", {"providerCallId": provider_call_id, "status": "ringing"})
+                    )
+                elif call_status == "active" and not sip_state["answered"]:
+                    sip_state["answered"] = True
+                    answered_evt.set()
+                    if not sip_state["in_progress_sent"]:
+                        sip_state["in_progress_sent"] = True
+                        asyncio.create_task(
+                            post_internal("/internal/events", {"providerCallId": provider_call_id, "status": "in_progress"})
+                        )
+                elif call_status in ("hangup", "failed"):
+                    done_evt.set()
 
     for p in ctx.room.remote_participants.values():
-        _capture_caller(p)
+        _inspect_sip_attrs(p)
 
     @ctx.room.on("participant_connected")
     def _on_join(participant: Any) -> None:
-        _capture_caller(participant)
+        _inspect_sip_attrs(participant)
+
+    @ctx.room.on("participant_attributes_changed")
+    def _on_attrs(changed_attrs: Any, participant: Any) -> None:
+        _inspect_sip_attrs(participant)
 
     @ctx.room.on("sip_dtmf_received")
     def _on_sip_dtmf(pkt: Any) -> None:
@@ -252,11 +286,9 @@ async def entrypoint(ctx: JobContext) -> None:
                 )
             )
 
-    done_evt = asyncio.Event()
-
     @ctx.room.on("participant_disconnected")
     def _on_leave(participant: Any) -> None:
-        _capture_caller(participant)
+        _inspect_sip_attrs(participant)
         done_evt.set()
 
     await session.start(
@@ -269,6 +301,44 @@ async def entrypoint(ctx: JobContext) -> None:
             instructions="Greet the caller concisely and ask how you can help (or for their owner PIN)."
         )
     else:
+        # Wait for the SIP callee to actually answer (or fail/reject) before speaking.
+        wait_answer = asyncio.create_task(answered_evt.wait())
+        wait_done = asyncio.create_task(done_evt.wait())
+        try:
+            done_set, pending = await asyncio.wait(
+                {wait_answer, wait_done},
+                timeout=65.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+        except Exception:
+            wait_answer.cancel()
+            wait_done.cancel()
+
+        if not sip_state["answered"]:
+            code = sip_state["code"]
+            desc = sip_state["desc"]
+            if code in ("486", "600"):
+                final_status = "busy"
+                err_msg = f"Line busy (SIP {code}{': ' + desc if desc else ''})."
+            elif code in ("408", "480", "487") or (not done_evt.is_set()):
+                final_status = "no_answer"
+                err_msg = f"No answer{f' (SIP {code}: {desc})' if code else ''}."
+            else:
+                final_status = "failed"
+                err_msg = (
+                    f"SIP {code}: {desc}"
+                    if code
+                    else "SIP call was rejected or failed before answer. Check Voice Bridge logs for carrier details."
+                )
+            log.warning("Outbound call %s ended before answer (%s): %s", provider_call_id, final_status, err_msg)
+            await post_internal(
+                "/internal/events",
+                {"providerCallId": provider_call_id, "status": final_status, "error": err_msg},
+            )
+            return
+
         await session.generate_reply(
             instructions="Start the call now following your system instructions with a clear upfront AI disclosure."
         )
@@ -282,7 +352,7 @@ async def entrypoint(ctx: JobContext) -> None:
     if is_inbound:
         caller_msgs = " ".join(l["text"] for l in collected_lines if l["role"] == "callee").strip()
         for p in ctx.room.remote_participants.values():
-            _capture_caller(p)
+            _inspect_sip_attrs(p)
         caller_from = caller_from_holder[0]
         pin_str = "".join(d for d in dtmf_digits if d.isdigit())
         await post_internal(
@@ -300,4 +370,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))
+    # Bind internal worker HTTP probe to localhost on an ephemeral port (0) by default
+    # so host-network mode never collides with port 8081 on the user's machine.
+    worker_port = int(os.environ.get("WORKER_HTTP_PORT", "0"))
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, host="127.0.0.1", port=worker_port))

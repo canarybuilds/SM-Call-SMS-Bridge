@@ -22,6 +22,7 @@ import {
   normalizeTtsProvider,
   sanitizeRuntimeConfig,
   signSteelmothWebhook,
+  TRUNK_SCHEMA_VERSION,
   validateDialRequest,
   validateDtmf,
   validateRuntimeConfigPatch,
@@ -99,6 +100,7 @@ export function createBridgeServer(opts: {
   server: http.Server;
   calls: Map<string, CallRecord>;
   getRuntimeSettings: () => RuntimeBridgeSettings;
+  markTrunkSynced: (trunkId: string, schemaVersion: number) => void;
   closeAllTimers: () => void;
 } {
   const { config, telephony, configStore } = opts;
@@ -327,7 +329,7 @@ export function createBridgeServer(opts: {
         let inboundTrunkId: string | undefined;
         const shouldSyncTrunk =
           Boolean(runtime.sipAddress && runtime.sipFromNumber && config.livekitConfigured && telephony.syncSipTrunks) &&
-          (v.sipChanged || body.forceSyncTrunk === true);
+          (v.sipChanged || (runtime.trunkSchemaVersion ?? 0) < TRUNK_SCHEMA_VERSION || body.forceSyncTrunk === true);
 
         if (shouldSyncTrunk && telephony.syncSipTrunks) {
           try {
@@ -340,9 +342,11 @@ export function createBridgeServer(opts: {
               steelmothUrl: runtime.steelmothUrl || undefined,
             });
             runtime.sipTrunkId = synced.outboundTrunkId;
+            runtime.trunkSchemaVersion = TRUNK_SCHEMA_VERSION;
             inboundTrunkId = synced.inboundTrunkId;
             sipTrunkProvisioned = true;
             configStore?.save(runtime);
+            console.log(`[steelmoth-voice-bridge] synced SIP outbound trunk ${synced.outboundTrunkId} (${runtime.sipAddress})`);
           } catch (err) {
             sendJson(res, 502, {
               ok: false,
@@ -427,6 +431,7 @@ export function createBridgeServer(opts: {
         }, p.maxMinutes * 60_000 + 15_000);
         calls.set(providerCallId, rec);
 
+        console.log(`[steelmoth-voice-bridge] dial ${providerCallId} -> ${p.to} (room=${roomName})`);
         sendJson(res, 200, { providerCallId, status: 'queued' });
         return;
       }
@@ -513,6 +518,11 @@ export function createBridgeServer(opts: {
     server,
     calls,
     getRuntimeSettings: () => ({ ...runtime }),
+    markTrunkSynced: (trunkId: string, schemaVersion: number) => {
+      runtime.sipTrunkId = trunkId;
+      runtime.trunkSchemaVersion = schemaVersion;
+      configStore?.save(runtime);
+    },
     closeAllTimers: () => {
       for (const rec of calls.values()) clearWatchdog(rec);
     },

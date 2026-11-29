@@ -5,7 +5,8 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-export const BRIDGE_VERSION = '0.2.0';
+export const BRIDGE_VERSION = '0.2.1';
+export const TRUNK_SCHEMA_VERSION = 2;
 export const EMERGENCY_NUMBERS = new Set(['000', '112', '911', '999', '106', '111', '110', '119']);
 const DTMF_RE = /^[0-9*#wW]{1,24}$/;
 const LONG_DIGIT_RUN_RE = /\d{13,}/;
@@ -31,6 +32,7 @@ export interface RuntimeBridgeSettings {
   fishApiKey: string;
   fishReferenceId: string;
   sipTrunkId: string;
+  trunkSchemaVersion?: number;
   updatedAt?: number;
 }
 
@@ -405,6 +407,7 @@ export function validateRuntimeConfigPatch(
     fishApiKey,
     fishReferenceId,
     sipTrunkId: sipChanged ? '' : current.sipTrunkId,
+    trunkSchemaVersion: sipChanged ? 0 : current.trunkSchemaVersion,
     updatedAt: Date.now(),
   };
 

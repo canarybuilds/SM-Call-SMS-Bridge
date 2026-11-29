@@ -1,4 +1,5 @@
 import { FileRuntimeConfigStore } from './config-store.js';
+import { TRUNK_SCHEMA_VERSION } from './core.js';
 import { LiveKitTwirpClient } from './livekit.js';
 import { createBridgeServer } from './server.js';
 
@@ -22,7 +23,7 @@ const telephony = new LiveKitTwirpClient({
   sipTrunkId: runtimeSettings.sipTrunkId,
 });
 
-const { server, closeAllTimers } = createBridgeServer({
+const { server, markTrunkSynced, closeAllTimers } = createBridgeServer({
   config: {
     sharedSecret,
     internalSecret,
@@ -45,6 +46,37 @@ server.listen(port, host, () => {
     `[steelmoth-voice-bridge] listening on http://${host}:${port} ` +
       `(SIP=${runtimeSettings.sipAddress || 'awaiting-ui-config'}, TTS=${runtimeSettings.ttsProvider})`,
   );
+
+  // Auto-upgrade existing LiveKit SIP trunks in the background when bridge trunk schema updates.
+  if (
+    runtimeSettings.sipAddress &&
+    runtimeSettings.sipFromNumber &&
+    livekitApiKey &&
+    livekitApiSecret &&
+    (runtimeSettings.trunkSchemaVersion ?? 0) < TRUNK_SCHEMA_VERSION
+  ) {
+    const syncOnce = async () => {
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        try {
+          const synced = await telephony.syncSipTrunks({
+            address: runtimeSettings.sipAddress,
+            authUser: runtimeSettings.sipAuthUser,
+            authPassword: runtimeSettings.sipAuthPassword,
+            fromNumber: runtimeSettings.sipFromNumber,
+            transport: runtimeSettings.sipTransport,
+            steelmothUrl: runtimeSettings.steelmothUrl || undefined,
+          });
+          markTrunkSynced(synced.outboundTrunkId, TRUNK_SCHEMA_VERSION);
+          console.log(`[steelmoth-voice-bridge] auto-upgraded LiveKit SIP trunk to v${TRUNK_SCHEMA_VERSION}: ${synced.outboundTrunkId}`);
+          return;
+        } catch (err) {
+          console.warn(`[steelmoth-voice-bridge] startup SIP trunk sync attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`);
+          await new Promise((r) => setTimeout(r, 2500 * attempt));
+        }
+      }
+    };
+    void syncOnce();
+  }
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

@@ -73,14 +73,20 @@ async function main() {
   let trunkId = match?.sip_trunk_id || match?.sipTrunkId;
 
   if (!trunkId) {
+    const sipHost = address.replace(/^sips?:/i, '').split('/')[0].split(':')[0].trim();
+    const isDomainHost = Boolean(
+      sipHost && !/^\d{1,3}(\.\d{1,3}){3}$/.test(sipHost) && !sipHost.startsWith('[') && !sipHost.includes(':'),
+    );
+    const outboundNumbers = authUser && authUser !== fromNumber ? [authUser, fromNumber] : [fromNumber];
     const created = await sipRpc(httpUrl, token, 'CreateSIPOutboundTrunk', {
       trunk: {
         name: 'steelmoth-outbound',
         address,
         transport,
-        numbers: [fromNumber],
+        numbers: outboundNumbers,
         ...(authUser ? { auth_username: authUser } : {}),
         ...(authPass ? { auth_password: authPass } : {}),
+        ...(isDomainHost ? { from_host: sipHost } : {}),
       },
     });
     trunkId = created.sip_trunk_id || created.sipTrunkId;

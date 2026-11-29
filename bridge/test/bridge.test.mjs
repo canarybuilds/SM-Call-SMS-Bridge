@@ -441,10 +441,20 @@ describe('open_bridge v1 + v2 HTTP server end-to-end', () => {
       assert.equal('sipAuthPassword' in put1Json.config, false);
       assert.equal('llmApiKey' in put1Json.config, false);
 
-      // Verify LiveKit deleted old outbound trunk and created new outbound + inbound + dispatch rule
+      // Verify LiveKit deleted old outbound trunk and created new outbound (with from_host + authUser From identity) + inbound + dispatch rule
       assert.equal(syncCalls.length, 1);
       assert.equal(lkCalls.some((c) => c.url.endsWith('DeleteSIPTrunk') && c.body.sip_trunk_id === 'ST_old_1'), true);
-      assert.equal(lkCalls.some((c) => c.url.endsWith('CreateSIPOutboundTrunk') && c.body.trunk.auth_username === 'user123'), true);
+      assert.equal(
+        lkCalls.some(
+          (c) =>
+            c.url.endsWith('CreateSIPOutboundTrunk') &&
+            c.body.trunk.auth_username === 'user123' &&
+            c.body.trunk.from_host === 'sip.example-carrier.test' &&
+            c.body.trunk.numbers[0] === 'user123' &&
+            c.body.trunk.numbers[1] === '+61890001234',
+        ),
+        true,
+      );
       assert.equal(lkCalls.some((c) => c.url.endsWith('CreateSIPInboundTrunk')), true);
       assert.equal(lkCalls.some((c) => c.url.endsWith('CreateSIPDispatchRule')), true);
 
