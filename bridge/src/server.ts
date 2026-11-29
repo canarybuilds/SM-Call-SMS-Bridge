@@ -120,10 +120,12 @@ export function createBridgeServer(opts: {
         llmBaseUrl: 'https://api.openai.com/v1',
         llmApiKey: '',
         llmModel: config.llmModel || 'gpt-4o-mini',
+        sttProvider: 'whisper',
         ttsProvider: normalizeTtsProvider(config.ttsProvider, 'kokoro'),
         ttsVoice: 'af_heart',
-        fishApiUrl: 'https://api.fish.audio/v1/tts',
+        fishApiUrl: 'https://api.fish.audio',
         fishApiKey: '',
+        fishModel: 's2.1-pro',
         fishReferenceId: '',
         sipTrunkId: '',
       };

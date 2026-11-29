@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -26,6 +27,11 @@ from livekit.agents import AutoSubscribe, JobContext, WorkerOptions, cli
 from livekit.agents.voice import Agent, AgentSession
 from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
+
+try:
+    from livekit.plugins import fishaudio as lk_fishaudio
+except Exception:  # pragma: no cover - optional outside Docker image
+    lk_fishaudio = None
 
 logging.basicConfig(level=logging.INFO, format="[voice-worker] %(levelname)s %(message)s")
 log = logging.getLogger("steelmoth-voice-worker")
@@ -36,8 +42,9 @@ BRIDGE_INTERNAL_SECRET = (
     os.environ.get("BRIDGE_INTERNAL_SECRET") or os.environ.get("BRIDGE_SHARED_SECRET") or ""
 ).strip()
 
+STT_PROVIDER = os.environ.get("STT_PROVIDER", "whisper").strip().lower()
 STT_URL = os.environ.get("STT_URL", "http://127.0.0.1:8000/v1/audio/transcriptions").strip()
-STT_MODEL = os.environ.get("STT_MODEL", "Systran/faster-whisper-small").strip()
+STT_MODEL = os.environ.get("STT_MODEL", "Systran/faster-whisper-base").strip()
 STT_API_KEY = os.environ.get("STT_API_KEY", "not-needed").strip()
 
 TTS_PROVIDER = os.environ.get("TTS_PROVIDER", "kokoro").strip().lower()
@@ -45,14 +52,18 @@ TTS_URL = os.environ.get("TTS_URL", "http://127.0.0.1:8880/v1/audio/speech").str
 TTS_MODEL = os.environ.get("TTS_MODEL", "kokoro").strip()
 TTS_VOICE = os.environ.get("TTS_VOICE", "af_heart").strip()
 TTS_API_KEY = os.environ.get("TTS_API_KEY", "not-needed").strip()
-FISH_API_URL = os.environ.get("FISH_API_URL", "https://api.fish.audio/v1/tts").strip()
+FISH_API_URL = os.environ.get("FISH_API_URL", "https://api.fish.audio").strip()
 FISH_API_KEY = os.environ.get("FISH_API_KEY", "").strip()
+FISH_MODEL = os.environ.get("FISH_MODEL", "s2.1-pro").strip()
 FISH_REFERENCE_ID = os.environ.get("FISH_REFERENCE_ID", "").strip()
 
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").strip()
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()
 LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini").strip()
 RUNTIME_CONFIG_PATH = os.environ.get("BRIDGE_RUNTIME_CONFIG_PATH", "/data/runtime-config.json").strip()
+
+_GOODBYE_RE = re.compile(r"\b(goodbye|good bye|bye now|bye!|take care|have a (great|good|wonderful|lovely) (day|evening|night))\b", re.I)
+_MD_CLEAN_RE = re.compile(r"(\*\*|\*|__|`|~~)")
 
 
 def load_runtime_config() -> dict[str, Any]:
@@ -79,7 +90,63 @@ def _base_v1(url: str) -> str:
     return clean
 
 
-def build_stt() -> lk_openai.STT:
+def _fish_base_url(url: str) -> str:
+    """Normalize Fish Audio base URL to origin root (e.g. https://api.fish.audio)."""
+    clean = (url or "https://api.fish.audio").strip().rstrip("/")
+    for suffix in ("/v1/tts", "/v1/asr", "/v1"):
+        if clean.endswith(suffix):
+            return clean[: -len(suffix)]
+    return clean or "https://api.fish.audio"
+
+
+def _format_spoken_phone(raw_from: str, default_cc: str = "+1") -> str:
+    """Format an E.164 callback number cleanly for spoken phone delivery (e.g. +61890001234 -> 08 9000 1234)."""
+    num = (raw_from or "").strip()
+    if not num:
+        return ""
+    cc = (default_cc or "+1").strip()
+    if not cc.startswith("+"):
+        cc = f"+{cc}"
+    if cc == "+61" and num.startswith("+61") and len(num) == 12:
+        nat = f"0{num[3:]}"
+        if nat.startswith("04"):
+            return f"{nat[:4]} {nat[4:7]} {nat[7:]}"
+        return f"{nat[:2]} {nat[2:6]} {nat[6:]}"
+    return num
+
+
+def _augment_outbound_instructions(base_instructions: str, callback_from: str, default_cc: str) -> str:
+    spoken_cb = _format_spoken_phone(callback_from, default_cc)
+    rules = [
+        "PHONE CALL CONVERSATION RULES (CRITICAL):",
+        "- You are ALWAYS the CALLER making this outgoing phone call on behalf of your user. The person who answers is the business or recipient you called — NEVER reverse roles or act as the business.",
+        "- NEVER invent, guess, or make up last names, partner/guest names, addresses, dietary needs, or personal facts that are not written above. If asked for something you were not given (such as a last name, second guest name, or allergies), answer simply and honestly (for example: 'I only have their first name' or 'No allergies noted').",
+        "- Speak in natural, concise 1 to 2 sentence phone turns. Output PLAIN SPOKEN WORDS ONLY — never use markdown, asterisks (**), bullet points, or emojis.",
+    ]
+    if spoken_cb:
+        rules.append(
+            f"- If the business asks for a callback phone number to hold a reservation or follow up, you MAY give this callback number: {spoken_cb}. Never share passwords, PINs, or payment card numbers."
+        )
+    return f"{base_instructions.strip()}\n\n" + "\n".join(rules)
+
+
+def build_stt(runtime: dict[str, Any] | None = None) -> Any:
+    """Pluggable STT: local CPU Faster-Whisper (default, 0 MB VRAM) or native Fish Audio streaming ASR."""
+    rt = runtime or {}
+    provider = str(rt.get("sttProvider") or STT_PROVIDER).strip().lower() or "whisper"
+    if provider == "fish":
+        fish_key = str(rt.get("fishApiKey") or FISH_API_KEY).strip()
+        fish_url = _fish_base_url(str(rt.get("fishApiUrl") or FISH_API_URL))
+        if fish_key and lk_fishaudio is not None:
+            log.info("Using native Fish Audio streaming STT (transcribe-stream-1)")
+            return lk_fishaudio.STT(
+                api_key=fish_key,
+                model="transcribe-stream-1",
+                eager_eot=True,
+                interim_results=True,
+                base_url=fish_url,
+            )
+        log.warning("STT_PROVIDER=fish selected without FISH_API_KEY; falling back to local CPU Whisper")
     return lk_openai.STT(
         model=STT_MODEL,
         base_url=_base_v1(STT_URL),
@@ -99,22 +166,31 @@ def build_llm(model_override: str | None = None, runtime: dict[str, Any] | None 
     )
 
 
-def build_tts(runtime: dict[str, Any] | None = None) -> lk_openai.TTS:
-    """Pluggable OpenAI-compatible TTS: local CPU Kokoro (default), Fish Audio, or OpenAI."""
+def build_tts(runtime: dict[str, Any] | None = None) -> Any:
+    """Pluggable TTS: local CPU Kokoro (default), native Fish Audio WebSocket TTS, or OpenAI."""
     rt = runtime or {}
     provider = str(rt.get("ttsProvider") or TTS_PROVIDER).strip().lower() or "kokoro"
     voice = str(rt.get("ttsVoice") or TTS_VOICE).strip() or "af_heart"
     llm_key = str(rt.get("llmApiKey") or LLM_API_KEY).strip()
     if provider == "fish":
-        fish_url = str(rt.get("fishApiUrl") or FISH_API_URL).strip() or "https://api.fish.audio/v1/tts"
+        fish_url = _fish_base_url(str(rt.get("fishApiUrl") or FISH_API_URL))
         fish_key = str(rt.get("fishApiKey") or FISH_API_KEY).strip()
+        fish_model = str(rt.get("fishModel") or FISH_MODEL).strip() or "s2.1-pro"
         fish_ref = str(rt.get("fishReferenceId") or FISH_REFERENCE_ID).strip()
-        return lk_openai.TTS(
-            model=fish_ref or "speech-1.6",
-            voice=fish_ref or voice,
-            base_url=_base_v1(fish_url),
-            api_key=fish_key or TTS_API_KEY or "not-needed",
-        )
+        if not fish_ref and re.fullmatch(r"[0-9a-fA-F]{32}", voice):
+            fish_ref = voice
+        if fish_key and lk_fishaudio is not None:
+            kwargs: dict[str, Any] = {
+                "api_key": fish_key,
+                "model": fish_model,
+                "base_url": fish_url,
+                "latency_mode": "low",
+            }
+            if fish_ref:
+                kwargs["voice_id"] = fish_ref
+            log.info("Using native Fish Audio streaming TTS (model=%s, custom_voice=%s)", fish_model, bool(fish_ref))
+            return lk_fishaudio.TTS(**kwargs)
+        log.warning("TTS_PROVIDER=fish selected without FISH_API_KEY; falling back to local CPU Kokoro")
     if provider == "openai":
         return lk_openai.TTS(
             model=TTS_MODEL if TTS_MODEL != "kokoro" else "gpt-4o-mini-tts",
@@ -260,9 +336,17 @@ async def entrypoint(ctx: JobContext) -> None:
             log.warning("Failed to handle steelmoth.dtmf payload: %s", exc)
 
     runtime = load_runtime_config()
+    if not is_inbound:
+        callback_from = str(meta.get("from") or runtime.get("sipFromNumber") or os.environ.get("SIP_FROM_NUMBER", "")).strip()
+        default_cc = str(runtime.get("defaultCountryCode") or os.environ.get("SIP_DEFAULT_COUNTRY_CODE", "+1")).strip()
+        instructions = _augment_outbound_instructions(instructions, callback_from, default_cc)
+
+    callee_spoke_evt = asyncio.Event()
+    goodbye_task_holder: list[asyncio.Task[Any] | None] = [None]
+
     session = AgentSession(
         vad=silero.VAD.load(),
-        stt=build_stt(),
+        stt=build_stt(runtime),
         llm=build_llm(voice_model, runtime),
         tts=build_tts(runtime),
     )
@@ -273,10 +357,15 @@ async def entrypoint(ctx: JobContext) -> None:
         if not item:
             return
         role = "agent" if getattr(item, "role", "") == "assistant" else "callee"
-        text = getattr(item, "text_content", "") or ""
-        if not text.strip():
+        raw_text = getattr(item, "text_content", "") or ""
+        text = _MD_CLEAN_RE.sub("", raw_text).strip()
+        if not text:
             return
-        line = {"role": role, "text": text.strip(), "at": int(time.time() * 1000)}
+        if role == "callee":
+            callee_spoke_evt.set()
+            if goodbye_task_holder[0] and not goodbye_task_holder[0].done():
+                goodbye_task_holder[0].cancel()
+        line = {"role": role, "text": text, "at": int(time.time() * 1000)}
         collected_lines.append(line)
         if not is_inbound:
             asyncio.create_task(
@@ -285,6 +374,17 @@ async def entrypoint(ctx: JobContext) -> None:
                     {"providerCallId": provider_call_id, "transcript": [line]},
                 )
             )
+            # Clean auto-hangup after agent says goodbye and callee does not speak again for 4s
+            if role == "agent" and len(collected_lines) >= 2 and _GOODBYE_RE.search(text):
+                if goodbye_task_holder[0] and not goodbye_task_holder[0].done():
+                    goodbye_task_holder[0].cancel()
+
+                async def _auto_hangup_after_goodbye() -> None:
+                    await asyncio.sleep(4.5)
+                    log.info("Call %s finished cleanly after goodbye", provider_call_id)
+                    done_evt.set()
+
+                goodbye_task_holder[0] = asyncio.create_task(_auto_hangup_after_goodbye())
 
     @ctx.room.on("participant_disconnected")
     def _on_leave(participant: Any) -> None:
@@ -363,9 +463,15 @@ async def entrypoint(ctx: JobContext) -> None:
             )
             return
 
-        await session.generate_reply(
-            instructions="Start the call now following your system instructions with a clear upfront AI disclosure."
-        )
+        # Pause briefly (~1s) so if the recipient says "Hello?" first, we don't talk over them.
+        try:
+            await asyncio.wait_for(callee_spoke_evt.wait(), timeout=1.1)
+        except asyncio.TimeoutError:
+            pass
+        if not callee_spoke_evt.is_set() and not done_evt.is_set():
+            await session.generate_reply(
+                instructions="Start the call now in 1 to 2 short plain spoken sentences with your clear upfront AI disclosure and the reason you are calling."
+            )
 
     max_seconds = max(30, min(1800, int(meta.get("maxMinutes") or 5) * 60))
     try:

@@ -483,11 +483,22 @@ describe('open_bridge v1 + v2 HTTP server end-to-end', () => {
         headers: authHeaders,
         body: JSON.stringify({
           llmModel: 'mercury-2',
+          sttProvider: 'fish',
+          ttsProvider: 'fish',
+          fishModel: 's2.1-pro',
+          fishApiKey: 'fish-secret-7777',
+          fishReferenceId: '933563129e564b19a115bedd57b7406a',
         }),
       });
       assert.equal(put2.status, 200);
       const put2Json = await put2.json();
       assert.equal(put2Json.config.llmModel, 'mercury-2');
+      assert.equal(put2Json.config.sttProvider, 'fish');
+      assert.equal(put2Json.config.ttsProvider, 'fish');
+      assert.equal(put2Json.config.fishModel, 's2.1-pro');
+      assert.equal(put2Json.config.hasFishApiKey, true);
+      assert.equal(put2Json.config.fishApiKeyLast4, '7777');
+      assert.equal('fishApiKey' in put2Json.config, false);
       assert.equal(put2Json.config.hasSipPassword, true);
       assert.equal(put2Json.config.sipPasswordLast4, '9876');
       assert.equal(put2Json.config.hasLlmApiKey, true);

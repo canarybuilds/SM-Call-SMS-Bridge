@@ -40,7 +40,7 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      WHISPER__MODEL: ${STT_MODEL:-Systran/faster-whisper-small}
+      WHISPER__MODEL: ${STT_MODEL:-Systran/faster-whisper-base}
       WHISPER__INFERENCE_DEVICE: cpu
       WHISPER__COMPUTE_TYPE: int8
       UVICORN_HOST: 0.0.0.0

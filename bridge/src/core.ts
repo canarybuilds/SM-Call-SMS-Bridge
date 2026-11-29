@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-export const BRIDGE_VERSION = '0.2.3';
+export const BRIDGE_VERSION = '0.3.0';
 export const TRUNK_SCHEMA_VERSION = 3;
 export const EMERGENCY_NUMBERS = new Set(['000', '112', '911', '999', '106', '111', '110', '119']);
 const DTMF_RE = /^[0-9*#wW]{1,24}$/;
@@ -18,7 +18,9 @@ const E164_WHOLESALE_CARRIER_RE = /(?:^|\.)(?:telnyx|twilio|plivo|vonage|nexmo|b
 export type CallStatus = 'queued' | 'ringing' | 'in_progress' | 'completed' | 'busy' | 'no_answer' | 'cancelled' | 'failed';
 export type SipTransport = 'udp' | 'tcp' | 'tls' | 'auto';
 export type SipDialFormat = 'auto' | 'e164' | 'national' | 'digits';
+export type SttProvider = 'whisper' | 'fish';
 export type TtsProvider = 'kokoro' | 'fish' | 'openai';
+export type FishTtsModel = 's2.1-pro' | 's2-pro' | 's1' | 'drama-3';
 
 export interface RuntimeBridgeSettings {
   sipAddress: string;
@@ -32,10 +34,12 @@ export interface RuntimeBridgeSettings {
   llmBaseUrl: string;
   llmApiKey: string;
   llmModel: string;
+  sttProvider: SttProvider;
   ttsProvider: TtsProvider;
   ttsVoice: string;
   fishApiUrl: string;
   fishApiKey: string;
+  fishModel: FishTtsModel;
   fishReferenceId: string;
   sipTrunkId: string;
   trunkSchemaVersion?: number;
@@ -52,9 +56,11 @@ export interface SanitizedBridgeSettings {
   steelmothUrl: string;
   llmBaseUrl: string;
   llmModel: string;
+  sttProvider: SttProvider;
   ttsProvider: TtsProvider;
   ttsVoice: string;
   fishApiUrl: string;
+  fishModel: FishTtsModel;
   fishReferenceId: string;
   sipTrunkId: string;
   hasSipPassword: boolean;
@@ -302,9 +308,21 @@ export function normalizeSipTransport(raw: unknown, fallback: SipTransport = 'ud
   return fallback;
 }
 
+export function normalizeSttProvider(raw: unknown, fallback: SttProvider = 'whisper'): SttProvider {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'whisper' || s === 'fish') return s;
+  return fallback;
+}
+
 export function normalizeTtsProvider(raw: unknown, fallback: TtsProvider = 'kokoro'): TtsProvider {
   const s = String(raw ?? '').trim().toLowerCase();
   if (s === 'kokoro' || s === 'fish' || s === 'openai') return s;
+  return fallback;
+}
+
+export function normalizeFishModel(raw: unknown, fallback: FishTtsModel = 's2.1-pro'): FishTtsModel {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 's2.1-pro' || s === 's2-pro' || s === 's1' || s === 'drama-3') return s;
   return fallback;
 }
 
@@ -314,13 +332,16 @@ export function sanitizeRuntimeConfig(s: RuntimeBridgeSettings): SanitizedBridge
     sipAuthUser: s.sipAuthUser,
     sipFromNumber: s.sipFromNumber,
     sipTransport: s.sipTransport,
+    ...(s.sipDialFormat ? { sipDialFormat: s.sipDialFormat } : {}),
     defaultCountryCode: s.defaultCountryCode,
     steelmothUrl: s.steelmothUrl,
     llmBaseUrl: s.llmBaseUrl,
     llmModel: s.llmModel,
+    sttProvider: s.sttProvider || 'whisper',
     ttsProvider: s.ttsProvider,
     ttsVoice: s.ttsVoice,
     fishApiUrl: s.fishApiUrl,
+    fishModel: s.fishModel || 's2.1-pro',
     fishReferenceId: s.fishReferenceId,
     sipTrunkId: s.sipTrunkId,
     hasSipPassword: Boolean(s.sipAuthPassword.trim()),
@@ -414,12 +435,16 @@ export function validateRuntimeConfigPatch(
   const llmApiKey = raw.clearLlmApiKey === true ? '' : (incomingLlmKey || current.llmApiKey);
   const llmModel = str('llmModel', current.llmModel || 'gpt-4o-mini', 100) || 'gpt-4o-mini';
 
+  const sttProvider = 'sttProvider' in raw && raw.sttProvider !== undefined
+    ? normalizeSttProvider(raw.sttProvider, current.sttProvider || 'whisper')
+    : (current.sttProvider || 'whisper');
+
   const ttsProvider = 'ttsProvider' in raw && raw.ttsProvider !== undefined
     ? normalizeTtsProvider(raw.ttsProvider, current.ttsProvider || 'kokoro')
     : (current.ttsProvider || 'kokoro');
   const ttsVoice = str('ttsVoice', current.ttsVoice || 'af_heart', 80) || 'af_heart';
 
-  const fishApiUrl = str('fishApiUrl', current.fishApiUrl || 'https://api.fish.audio/v1/tts', 300);
+  const fishApiUrl = str('fishApiUrl', current.fishApiUrl || 'https://api.fish.audio', 300);
   if (fishApiUrl) {
     try {
       const u = new URL(fishApiUrl);
@@ -432,7 +457,13 @@ export function validateRuntimeConfigPatch(
   }
   const incomingFishKey = typeof raw.fishApiKey === 'string' ? raw.fishApiKey.trim().slice(0, 256) : '';
   const fishApiKey = raw.clearFishApiKey === true ? '' : (incomingFishKey || current.fishApiKey);
+  const fishModel = 'fishModel' in raw && raw.fishModel !== undefined
+    ? normalizeFishModel(raw.fishModel, current.fishModel || 's2.1-pro')
+    : (current.fishModel || 's2.1-pro');
   const fishReferenceId = str('fishReferenceId', current.fishReferenceId, 128);
+  const sipDialFormat = 'sipDialFormat' in raw && raw.sipDialFormat !== undefined
+    ? normalizeSipDialFormat(raw.sipDialFormat, current.sipDialFormat || 'auto')
+    : (current.sipDialFormat || 'auto');
 
   const sipChanged =
     sipAddressRaw !== current.sipAddress ||
@@ -449,15 +480,18 @@ export function validateRuntimeConfigPatch(
     sipAuthPassword,
     sipFromNumber,
     sipTransport,
+    sipDialFormat,
     defaultCountryCode,
     steelmothUrl: rawSteelmothUrl,
     llmBaseUrl,
     llmApiKey,
     llmModel,
+    sttProvider,
     ttsProvider,
     ttsVoice,
     fishApiUrl,
     fishApiKey,
+    fishModel,
     fishReferenceId,
     sipTrunkId: sipChanged ? '' : current.sipTrunkId,
     trunkSchemaVersion: sipChanged ? 0 : current.trunkSchemaVersion,

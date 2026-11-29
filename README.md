@@ -12,8 +12,8 @@ Optional, **100% standalone companion repository** for [Steelmoth](https://githu
 | --- | --- | --- | --- |
 | `livekit` + `redis` | Real-time media router (`network_mode: host`) | `7880`, `7881` | 0 MB |
 | `livekit-sip` | Worldwide RFC 3261 SIP trunking (UDP/TCP 5060, RTP 10000–20000) | `5060` | 0 MB |
-| `whisper-stt` | Local CPU Faster-Whisper `int8` (`/v1/audio/transcriptions`) | `8000` | 0 MB |
-| `kokoro-tts` | Local CPU Kokoro ONNX (`/v1/audio/speech`) | `8880` | 0 MB |
+| `whisper-stt` | Local CPU Faster-Whisper `base` `int8` (`/v1/audio/transcriptions`) or optional Fish Audio streaming STT | `8000` | 0 MB |
+| `kokoro-tts` | Local CPU Kokoro ONNX (`/v1/audio/speech`) or optional native Fish Audio WebSocket TTS (`s2.1-pro`, `s2-pro`, `s1`, `drama-3`) | `8880` | 0 MB |
 | `bridge-api` | Steelmoth `open_bridge` v1 + v2 HTTP API, live UI config & HMAC signer | `8090` | 0 MB |
 | `voice-worker` | LiveKit Agents worker (Silero CPU VAD → STT → swappable LLM → Kokoro / Fish / OpenAI TTS) | internal | 0 MB |
 
