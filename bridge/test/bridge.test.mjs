@@ -450,8 +450,8 @@ describe('open_bridge v1 + v2 HTTP server end-to-end', () => {
             c.url.endsWith('CreateSIPOutboundTrunk') &&
             c.body.trunk.auth_username === 'user123' &&
             c.body.trunk.from_host === 'sip.example-carrier.test' &&
-            c.body.trunk.numbers[0] === 'user123' &&
-            c.body.trunk.numbers[1] === '+61890001234',
+            c.body.trunk.numbers.length === 1 &&
+            c.body.trunk.numbers[0] === 'user123',
         ),
         true,
       );

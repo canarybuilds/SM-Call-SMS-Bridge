@@ -9,6 +9,7 @@ export interface LiveKitClientConfig {
   apiKey: string;
   apiSecret: string;
   sipAddress: string;
+  sipAuthUser?: string;
   sipTrunkId?: string;
 }
 
@@ -130,6 +131,7 @@ export class LiveKitTwirpClient implements LiveKitTelephony {
       {
         sip_trunk_id: trunkId,
         sip_call_to: opts.callTo,
+        ...(this.cfg.sipAuthUser?.trim() ? { sip_number: this.cfg.sipAuthUser.trim() } : {}),
         room_name: opts.roomName,
         participant_identity: opts.participantIdentity,
         participant_name: opts.participantName,
@@ -184,6 +186,7 @@ export class LiveKitTwirpClient implements LiveKitTelephony {
     const transport = TRANSPORT_ENUM[opts.transport] || 'SIP_TRANSPORT_UDP';
 
     this.cfg.sipAddress = address;
+    this.cfg.sipAuthUser = authUser;
 
     // 1. Replace any existing `steelmoth-outbound` trunk so credential updates apply cleanly.
     const existingOut = await this.rpc<{ items?: Array<{ name?: string; sip_trunk_id?: string; sipTrunkId?: string }> }>(
@@ -203,10 +206,10 @@ export class LiveKitTwirpClient implements LiveKitTelephony {
     const isDomainHost = Boolean(
       sipHost && !/^\d{1,3}(\.\d{1,3}){3}$/.test(sipHost) && !sipHost.startsWith('[') && !sipHost.includes(':'),
     );
-    // When SIP username auth is configured, put `authUser` first in `numbers` so LiveKit sends
-    // `From: <sip:<authUser>@<from_host>>` (required by registrar-based SIP providers like Leaptel,
-    // Crazytel, VoIP.ms, Sipgate, and FreePBX to pass SIP Digest 401 authentication).
-    const outboundNumbers = authUser && authUser !== fromNumber ? [authUser, fromNumber] : [fromNumber];
+    // LiveKit picks a random entry from `numbers` if multiple are listed! When SIP username auth
+    // is configured, set `numbers: [authUser]` so `From: <sip:<authUser>@<from_host>>` is always
+    // deterministic and matches SIP Digest authentication.
+    const outboundNumbers = authUser ? [authUser] : [fromNumber];
 
     const trunkPayload: Record<string, unknown> = {
       name: 'steelmoth-outbound',

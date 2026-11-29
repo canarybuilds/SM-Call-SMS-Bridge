@@ -77,7 +77,7 @@ async function main() {
     const isDomainHost = Boolean(
       sipHost && !/^\d{1,3}(\.\d{1,3}){3}$/.test(sipHost) && !sipHost.startsWith('[') && !sipHost.includes(':'),
     );
-    const outboundNumbers = authUser && authUser !== fromNumber ? [authUser, fromNumber] : [fromNumber];
+    const outboundNumbers = authUser ? [authUser] : [fromNumber];
     const created = await sipRpc(httpUrl, token, 'CreateSIPOutboundTrunk', {
       trunk: {
         name: 'steelmoth-outbound',

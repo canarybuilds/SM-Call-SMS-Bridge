@@ -20,6 +20,7 @@ const telephony = new LiveKitTwirpClient({
   apiKey: livekitApiKey,
   apiSecret: livekitApiSecret,
   sipAddress: runtimeSettings.sipAddress,
+  sipAuthUser: runtimeSettings.sipAuthUser,
   sipTrunkId: runtimeSettings.sipTrunkId,
 });
 
