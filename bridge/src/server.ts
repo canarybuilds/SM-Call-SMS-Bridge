@@ -3,6 +3,8 @@
  *
  * Endpoints:
  *   GET  /health                     Read-only probe (never dials)
+ *   GET  /config                     Read sanitized runtime SIP & voice settings (Bearer auth)
+ *   PUT  /config                     Update SIP & voice settings + auto-provision LiveKit SIP trunks (Bearer auth)
  *   POST /dial                       Initiate SIP call via LiveKit SIP + room metadata
  *   POST /hangup                     Terminate active call & post final HMAC-signed webhook
  *   POST /transfer                   Live owner takeover via LiveKit TransferSIPParticipant
@@ -15,14 +17,20 @@ import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import {
   BRIDGE_VERSION,
+  isLlmReady,
   normalizeE164,
+  normalizeTtsProvider,
+  sanitizeRuntimeConfig,
   signSteelmothWebhook,
   validateDialRequest,
   validateDtmf,
+  validateRuntimeConfigPatch,
   verifyBearerToken,
   type CallStatus,
+  type RuntimeBridgeSettings,
   type TranscriptLine,
 } from './core.js';
+import type { RuntimeConfigStore } from './config-store.js';
 import type { LiveKitTelephony } from './livekit.js';
 
 export interface BridgeConfig {
@@ -84,15 +92,48 @@ function sendJson(res: ServerResponse, status: number, body: Record<string, unkn
 export function createBridgeServer(opts: {
   config: BridgeConfig;
   telephony: LiveKitTelephony;
+  runtimeSettings?: RuntimeBridgeSettings;
+  configStore?: RuntimeConfigStore;
   fetchImpl?: typeof fetch;
 }): {
   server: http.Server;
   calls: Map<string, CallRecord>;
+  getRuntimeSettings: () => RuntimeBridgeSettings;
   closeAllTimers: () => void;
 } {
-  const { config, telephony } = opts;
+  const { config, telephony, configStore } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const calls = new Map<string, CallRecord>();
+  let runtime: RuntimeBridgeSettings = opts.runtimeSettings
+    ? { ...opts.runtimeSettings }
+    : {
+        sipAddress: config.sipAddress,
+        sipAuthUser: '',
+        sipAuthPassword: '',
+        sipFromNumber: config.sipFromNumber,
+        sipTransport: 'udp',
+        defaultCountryCode: config.defaultCountryCode || '+1',
+        steelmothUrl: config.steelmothUrl,
+        llmBaseUrl: 'https://api.openai.com/v1',
+        llmApiKey: '',
+        llmModel: config.llmModel || 'gpt-4o-mini',
+        ttsProvider: normalizeTtsProvider(config.ttsProvider, 'kokoro'),
+        ttsVoice: 'af_heart',
+        fishApiUrl: 'https://api.fish.audio/v1/tts',
+        fishApiKey: '',
+        fishReferenceId: '',
+        sipTrunkId: '',
+      };
+
+  function syncRuntimeToConfig(): void {
+    config.sipAddress = runtime.sipAddress;
+    config.sipFromNumber = runtime.sipFromNumber;
+    config.defaultCountryCode = runtime.defaultCountryCode;
+    config.steelmothUrl = runtime.steelmothUrl;
+    config.ttsProvider = runtime.ttsProvider;
+    config.llmModel = runtime.llmModel;
+  }
+  syncRuntimeToConfig();
 
   async function postSignedWebhook(url: string, payload: Record<string, unknown>): Promise<boolean> {
     const rawBody = JSON.stringify(payload);
@@ -161,14 +202,20 @@ export function createBridgeServer(opts: {
           sendJson(res, 401, { ok: false, error: 'Unauthorized' });
           return;
         }
+        const authenticated = !config.sharedSecret || Boolean(authHeader && verifyBearerToken(authHeader, config.sharedSecret));
         const activeCount = [...calls.values()].filter((c) => !FINAL_STATUSES.has(c.status)).length;
         sendJson(res, 200, {
           ok: true,
           service: 'steelmoth-voice-bridge',
           version: BRIDGE_VERSION,
           protocol: 'open_bridge_v2',
-          sipConfigured: Boolean(config.sipAddress && config.sipFromNumber),
+          supportsRemoteConfig: true,
+          authRequired: Boolean(config.sharedSecret),
+          authenticated,
+          sipConfigured: Boolean(runtime.sipAddress && runtime.sipFromNumber),
+          sipTrunkReady: Boolean(runtime.sipTrunkId),
           livekitConfigured: config.livekitConfigured,
+          llmConfigured: isLlmReady(runtime),
           sttUrl: config.sttUrl,
           ttsProvider: config.ttsProvider,
           llmModel: config.llmModel,
@@ -245,9 +292,76 @@ export function createBridgeServer(opts: {
         return;
       }
 
-      // 3. All Steelmoth open_bridge mutating & status endpoints require Bearer auth
+      // 3. All Steelmoth open_bridge mutating, config & status endpoints require Bearer auth
       if (!verifyBearerToken(authHeader, config.sharedSecret)) {
         sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+        return;
+      }
+
+      // 3a. Read sanitized runtime SIP & voice settings (never returns raw passwords/keys)
+      if (method === 'GET' && path === '/config') {
+        sendJson(res, 200, {
+          ok: true,
+          config: sanitizeRuntimeConfig(runtime),
+          sipConfigured: Boolean(runtime.sipAddress && runtime.sipFromNumber),
+          sipTrunkReady: Boolean(runtime.sipTrunkId),
+          llmConfigured: isLlmReady(runtime),
+          livekitConfigured: config.livekitConfigured,
+        });
+        return;
+      }
+
+      // 3b. Update SIP & voice settings from Steelmoth Settings UI and auto-provision LiveKit SIP trunks
+      if ((method === 'PUT' || method === 'POST') && path === '/config') {
+        const body = await readJsonBody(req);
+        const v = validateRuntimeConfigPatch(body, runtime);
+        if (!v.ok) {
+          sendJson(res, 400, { ok: false, error: v.error });
+          return;
+        }
+        runtime = v.value;
+        syncRuntimeToConfig();
+        configStore?.save(runtime);
+
+        let sipTrunkProvisioned = false;
+        let inboundTrunkId: string | undefined;
+        const shouldSyncTrunk =
+          Boolean(runtime.sipAddress && runtime.sipFromNumber && config.livekitConfigured && telephony.syncSipTrunks) &&
+          (v.sipChanged || body.forceSyncTrunk === true);
+
+        if (shouldSyncTrunk && telephony.syncSipTrunks) {
+          try {
+            const synced = await telephony.syncSipTrunks({
+              address: runtime.sipAddress,
+              authUser: runtime.sipAuthUser,
+              authPassword: runtime.sipAuthPassword,
+              fromNumber: runtime.sipFromNumber,
+              transport: runtime.sipTransport,
+              steelmothUrl: runtime.steelmothUrl || undefined,
+            });
+            runtime.sipTrunkId = synced.outboundTrunkId;
+            inboundTrunkId = synced.inboundTrunkId;
+            sipTrunkProvisioned = true;
+            configStore?.save(runtime);
+          } catch (err) {
+            sendJson(res, 502, {
+              ok: false,
+              error: `Saved settings on bridge, but LiveKit SIP trunk sync failed: ${err instanceof Error ? err.message : String(err)}`,
+              config: sanitizeRuntimeConfig(runtime),
+            });
+            return;
+          }
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          config: sanitizeRuntimeConfig(runtime),
+          sipConfigured: Boolean(runtime.sipAddress && runtime.sipFromNumber),
+          sipTrunkId: runtime.sipTrunkId || null,
+          ...(inboundTrunkId ? { inboundTrunkId } : {}),
+          sipTrunkProvisioned,
+          llmConfigured: isLlmReady(runtime),
+        });
         return;
       }
 
@@ -398,6 +512,7 @@ export function createBridgeServer(opts: {
   return {
     server,
     calls,
+    getRuntimeSettings: () => ({ ...runtime }),
     closeAllTimers: () => {
       for (const rec of calls.values()) clearWatchdog(rec);
     },

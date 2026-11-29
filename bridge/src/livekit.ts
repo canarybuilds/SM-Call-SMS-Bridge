@@ -2,7 +2,7 @@
  * Zero-dependency LiveKit Server & LiveKit SIP Twirp HTTP RPC client.
  * Speaks official LiveKit JSON Twirp endpoints authenticated with HS256 JWTs.
  */
-import { buildSipTransferUri, mintLiveKitJwt } from './core.js';
+import { buildSipTransferUri, mintLiveKitJwt, type SipTransport } from './core.js';
 
 export interface LiveKitClientConfig {
   httpUrl: string;
@@ -10,6 +10,15 @@ export interface LiveKitClientConfig {
   apiSecret: string;
   sipAddress: string;
   sipTrunkId?: string;
+}
+
+export interface SyncSipTrunksInput {
+  address: string;
+  authUser: string;
+  authPassword: string;
+  fromNumber: string;
+  transport: SipTransport;
+  steelmothUrl?: string;
 }
 
 export interface LiveKitTelephony {
@@ -24,7 +33,15 @@ export interface LiveKitTelephony {
   }): Promise<{ sipCallId: string }>;
   transferSipParticipant(roomName: string, participantIdentity: string, toE164: string): Promise<void>;
   sendRoomData(roomName: string, topic: string, payload: Record<string, unknown>): Promise<void>;
+  syncSipTrunks?(opts: SyncSipTrunksInput): Promise<{ outboundTrunkId: string; inboundTrunkId?: string }>;
 }
+
+const TRANSPORT_ENUM: Record<SipTransport, string> = {
+  auto: 'SIP_TRANSPORT_AUTO',
+  udp: 'SIP_TRANSPORT_UDP',
+  tcp: 'SIP_TRANSPORT_TCP',
+  tls: 'SIP_TRANSPORT_TLS',
+};
 
 export class LiveKitTwirpClient implements LiveKitTelephony {
   private cfg: LiveKitClientConfig;
@@ -75,7 +92,7 @@ export class LiveKitTwirpClient implements LiveKitTelephony {
     const first = res.items?.[0];
     const id = first?.sip_trunk_id || first?.sipTrunkId;
     if (!id) {
-      throw new Error('No LiveKit SIP outbound trunk configured. Run `node scripts/setup-sip-trunks.mjs` first.');
+      throw new Error('No LiveKit SIP outbound trunk configured. Save your SIP credentials in Steelmoth Settings > Calls > Self-hosted SIP Voice Bridge.');
     }
     this.cachedTrunkId = id;
     return id;
@@ -153,5 +170,112 @@ export class LiveKitTwirpClient implements LiveKitTelephony {
       },
       { video: { roomAdmin: true, room: roomName } },
     );
+  }
+
+  /**
+   * Create or replace the `steelmoth-outbound` (and optional `steelmoth-inbound`) SIP trunks
+   * directly in LiveKit SIP whenever the user saves SIP settings from Steelmoth's UI.
+   */
+  async syncSipTrunks(opts: SyncSipTrunksInput): Promise<{ outboundTrunkId: string; inboundTrunkId?: string }> {
+    const address = opts.address.trim();
+    const fromNumber = opts.fromNumber.trim();
+    const authUser = opts.authUser.trim();
+    const authPass = opts.authPassword.trim();
+    const transport = TRANSPORT_ENUM[opts.transport] || 'SIP_TRANSPORT_UDP';
+
+    this.cfg.sipAddress = address;
+
+    // 1. Replace any existing `steelmoth-outbound` trunk so credential updates apply cleanly.
+    const existingOut = await this.rpc<{ items?: Array<{ name?: string; sip_trunk_id?: string; sipTrunkId?: string }> }>(
+      'livekit.SIP',
+      'ListSIPOutboundTrunk',
+      {},
+      { sip: { admin: true } },
+    );
+    for (const item of existingOut.items || []) {
+      const id = item.sip_trunk_id || item.sipTrunkId;
+      if (item.name === 'steelmoth-outbound' && id) {
+        await this.rpc('livekit.SIP', 'DeleteSIPTrunk', { sip_trunk_id: id }, { sip: { admin: true } }).catch(() => {});
+      }
+    }
+
+    const createdOut = await this.rpc<{ sip_trunk_id?: string; sipTrunkId?: string }>(
+      'livekit.SIP',
+      'CreateSIPOutboundTrunk',
+      {
+        trunk: {
+          name: 'steelmoth-outbound',
+          address,
+          transport,
+          numbers: [fromNumber],
+          ...(authUser ? { auth_username: authUser } : {}),
+          ...(authPass ? { auth_password: authPass } : {}),
+        },
+      },
+      { sip: { admin: true } },
+    );
+    const outboundTrunkId = createdOut.sip_trunk_id || createdOut.sipTrunkId || '';
+    if (!outboundTrunkId) {
+      throw new Error('LiveKit CreateSIPOutboundTrunk did not return a sip_trunk_id.');
+    }
+    this.cachedTrunkId = outboundTrunkId;
+
+    // 2. Optional inbound trunk + dispatch rule when Steelmoth URL is configured.
+    let inboundTrunkId: string | undefined;
+    if (opts.steelmothUrl?.trim()) {
+      const existingIn = await this.rpc<{ items?: Array<{ name?: string; sip_trunk_id?: string; sipTrunkId?: string }> }>(
+        'livekit.SIP',
+        'ListSIPInboundTrunk',
+        {},
+        { sip: { admin: true } },
+      ).catch(() => ({ items: [] }));
+      for (const item of existingIn.items || []) {
+        const id = item.sip_trunk_id || item.sipTrunkId;
+        if (item.name === 'steelmoth-inbound' && id) {
+          await this.rpc('livekit.SIP', 'DeleteSIPTrunk', { sip_trunk_id: id }, { sip: { admin: true } }).catch(() => {});
+        }
+      }
+      const createdIn = await this.rpc<{ sip_trunk_id?: string; sipTrunkId?: string }>(
+        'livekit.SIP',
+        'CreateSIPInboundTrunk',
+        {
+          trunk: {
+            name: 'steelmoth-inbound',
+            numbers: [fromNumber],
+            ...(authUser ? { auth_username: authUser } : {}),
+            ...(authPass ? { auth_password: authPass } : {}),
+          },
+        },
+        { sip: { admin: true } },
+      );
+      inboundTrunkId = createdIn.sip_trunk_id || createdIn.sipTrunkId || undefined;
+
+      if (inboundTrunkId) {
+        const rules = await this.rpc<{ items?: Array<{ name?: string; sip_dispatch_rule_id?: string; sipDispatchRuleId?: string }> }>(
+          'livekit.SIP',
+          'ListSIPDispatchRule',
+          {},
+          { sip: { admin: true } },
+        ).catch(() => ({ items: [] }));
+        for (const r of rules.items || []) {
+          const rid = r.sip_dispatch_rule_id || r.sipDispatchRuleId;
+          if (r.name === 'steelmoth-inbound-dispatch' && rid) {
+            await this.rpc('livekit.SIP', 'DeleteSIPDispatchRule', { sip_dispatch_rule_id: rid }, { sip: { admin: true } }).catch(() => {});
+          }
+        }
+        await this.rpc(
+          'livekit.SIP',
+          'CreateSIPDispatchRule',
+          {
+            name: 'steelmoth-inbound-dispatch',
+            trunk_ids: [inboundTrunkId],
+            rule: { dispatch_rule_individual: { room_prefix: 'inbound-' } },
+          },
+          { sip: { admin: true } },
+        );
+      }
+    }
+
+    return { outboundTrunkId, ...(inboundTrunkId ? { inboundTrunkId } : {}) };
   }
 }

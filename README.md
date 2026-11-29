@@ -14,55 +14,51 @@ Optional, **100% standalone companion repository** for [Steelmoth](https://githu
 | `livekit-sip` | Worldwide RFC 3261 SIP trunking (UDP/TCP 5060, RTP 10000–20000) | `5060` | 0 MB |
 | `whisper-stt` | Local CPU Faster-Whisper `int8` (`/v1/audio/transcriptions`) | `8000` | 0 MB |
 | `kokoro-tts` | Local CPU Kokoro ONNX (`/v1/audio/speech`) | `8880` | 0 MB |
-| `bridge-api` | Steelmoth `open_bridge` v1 + v2 HTTP API & HMAC webhook signer | `8090` | 0 MB |
+| `bridge-api` | Steelmoth `open_bridge` v1 + v2 HTTP API, live UI config & HMAC signer | `8090` | 0 MB |
 | `voice-worker` | LiveKit Agents worker (Silero CPU VAD → STT → swappable LLM → Kokoro / Fish / OpenAI TTS) | internal | 0 MB |
 
-*(Optional CUDA GPU acceleration is available via `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d`.)*
+*(Optional CUDA GPU acceleration is available via `--gpu` in the installer or `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d`.)*
 
 ---
 
-## Quick Start
+## Quick Start (One-Liner Install → Configure in Steelmoth UI)
 
-1. **Generate secrets and render LiveKit configs (`chmod 600 .env`):**
-   ```bash
-   ./scripts/init-env.sh
-   ```
-2. **Edit `.env`** with your SIP trunk credentials (`SIP_ADDRESS`, `SIP_AUTH_USER`, `SIP_AUTH_PASSWORD`, `SIP_FROM_NUMBER`) and your chosen OpenAI-compatible LLM (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` — e.g. Mercury 2, OpenAI, Ollama, or llama.cpp).
-3. **Start the CPU-only stack:**
-   ```bash
-   docker compose up -d --build
-   ```
-4. **Provision your LiveKit SIP outbound (and optional inbound) trunks from `.env`:**
-   ```bash
-   node scripts/setup-sip-trunks.mjs
-   ```
-5. **Connect Steelmoth:**
-   - Open Steelmoth → **Settings → Your agents → Calls**.
-   - Select **Open-Source Self-Hosted Bridge (BYO SIP)**.
-   - Set **Bridge URL** to `http://<this-host-or-tailscale-ip>:8090`.
-   - Set **Caller ID** to your `SIP_FROM_NUMBER` (E.164, e.g. `+61890001234` or `+14155550100`).
-   - Paste `BRIDGE_SHARED_SECRET` from `.env` into **Shared secret** (stored blindly in Steelmoth’s Vault; your SIP password and LLM API key never leave this host).
-   - Click **Test connection** (read-only `GET /health` check; never dials).
+### 1. Install and start the bridge with one command
+On any Linux host with Docker installed:
 
-Optional: point Steelmoth’s own `.env` at this sidecar’s local CPU speech servers too:
 ```bash
-STT_URL=http://<bridge-host>:8000/v1/audio/transcriptions
-STT_MODEL=Systran/faster-whisper-small
-TTS_URL=http://<bridge-host>:8880/v1/audio/speech
-TTS_MODEL=kokoro
+curl -fsSL https://raw.githubusercontent.com/canarybuilds/Steelmoth-Voice-Bridge/main/install.sh | bash
 ```
+
+*(If this repository is private on GitHub, run with `gh` CLI instead:)*
+```bash
+gh api repos/canarybuilds/Steelmoth-Voice-Bridge/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
+```
+
+The installer handles all host setup automatically (generates secrets, renders LiveKit configs, starts Docker, waits for `/health`) and prints your **Bridge URL** and **Shared Secret** at the end. **You do not need to edit `.env` or run trunk scripts manually.**
+
+### 2. Detect and enter your SIP credentials inside Steelmoth
+1. Open **Steelmoth → Settings → Your agents → Calls**.
+2. Expand **Self-hosted SIP Voice Bridge (optional)** (collapsed by default).
+3. Click **Detect Voice Bridge** — Steelmoth detects the running bridge and automatically enables all SIP and voice fields.
+4. Paste the **Shared Secret** printed by the installer, enter your **SIP server, SIP username, SIP password, Caller ID, country code, and Voice AI settings**, and click **Save & activate SIP bridge**.
+5. Steelmoth pushes your credentials securely over Bearer auth to the bridge, which persists them (`chmod 600`) and automatically provisions your LiveKit SIP trunk.
+
+*(Optional: you can still pass `--yes`, `--gpu`, `--port <port>`, or configure `.env` + `node scripts/setup-sip-trunks.mjs` directly for headless/IaC deployments.)*
 
 ---
 
 ## Implemented Steelmoth `open_bridge` Wire Contract
 
 ### v1 (Pinned — Required)
-- `GET /health` — Read-only probe for Steelmoth **Test connection** (optional Bearer auth; never dials).
+- `GET /health` — Read-only probe for Steelmoth **Detect Voice Bridge** & **Test connection** (optional Bearer auth; never dials).
 - `POST /dial` — Bearer-authenticated; accepts `{ callId, to, from, toName, instructions, maxMinutes, webhookUrl, voiceModel?, dtmfSequence? }`, returns `{ providerCallId, status: "queued" }`.
 - `POST /hangup` — Bearer-authenticated; accepts `{ providerCallId }`, tears down the LiveKit room/SIP participant.
 - **Outbound Webhooks → Steelmoth `webhookUrl`:** Supports `https://` and private LAN/Tailscale `http://`, signed with timestamped HMAC-SHA256 (`X-Steelmoth-Timestamp` + `X-Steelmoth-Signature: sha256=<hex>` over `${ts}.${rawBody}`).
 
-### v2 (Additive Extensions)
+### v2 (Additive Extensions & Live UI Config)
+- `GET /config` — Bearer-authenticated; returns sanitized runtime SIP & voice settings (never returns raw passwords or API keys).
+- `PUT /config` — Bearer-authenticated; saves SIP & voice settings atomically (`chmod 600 /data/runtime-config.json`) and automatically creates/updates the LiveKit SIP outbound (and optional inbound) trunks.
 - `POST /transfer` — Live owner call takeover via LiveKit SIP `TransferSIPParticipant`.
 - `POST /dtmf` — Mid-call DTMF tones (`0-9`, `*`, `#`, `w`; refuses >12 consecutive digits to block card/account exfiltration).
 - `GET /calls/:providerCallId` — Read-only status/transcript poll for Steelmoth’s stale-call reconciliation sweeper.
@@ -76,6 +72,6 @@ See [docs/sip-carriers.md](docs/sip-carriers.md) for generic RFC 3261 configurat
 
 ## Security
 
-- SIP trunk credentials and LLM API keys stay strictly inside this host’s `chmod 600 .env` file.
-- Only `BRIDGE_SHARED_SECRET` (minimum 32 characters) is shared with Steelmoth’s Vault.
+- SIP trunk passwords and LLM API keys stay strictly on the bridge host (`chmod 600` inside `data/runtime-config.json` or `.env`) and are never returned by `GET /config` or stored in Steelmoth’s plain database.
+- Only `BRIDGE_SHARED_SECRET` (minimum 32 characters) is stored blindly in Steelmoth’s Vault.
 - Emergency numbers (`000`, `112`, `911`, `999`, `106`) are refused inside the bridge in addition to Steelmoth’s own guardrails.

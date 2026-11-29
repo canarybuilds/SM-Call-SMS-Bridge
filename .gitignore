@@ -3,6 +3,7 @@
 !.env.example
 config/livekit.yaml
 config/sip.yaml
+data/
 node_modules/
 bridge/node_modules/
 bridge/dist/

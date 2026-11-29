@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   buildSipTransferUri,
@@ -7,9 +10,11 @@ import {
   normalizeE164,
   signSteelmothWebhook,
   validateDtmf,
+  validateRuntimeConfigPatch,
   validateWebhookUrl,
   verifyBearerToken,
 } from '../dist/core.js';
+import { FileRuntimeConfigStore } from '../dist/config-store.js';
 import { LiveKitTwirpClient } from '../dist/livekit.js';
 import { createBridgeServer } from '../dist/server.js';
 
@@ -313,6 +318,179 @@ describe('open_bridge v1 + v2 HTTP server end-to-end', () => {
     } finally {
       closeAllTimers();
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('supports GET/PUT /config remote UI setup, preserves write-only secrets, persists chmod 600, and auto-provisions LiveKit SIP trunks', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-bridge-cfg-'));
+    const cfgPath = path.join(tmpDir, 'runtime-config.json');
+    const store = new FileRuntimeConfigStore(cfgPath, {});
+    const initial = store.load();
+    const syncCalls = [];
+
+    const lkCalls = [];
+    const lkClient = new LiveKitTwirpClient(
+      {
+        httpUrl: 'http://127.0.0.1:7880',
+        apiKey: 'lk_key',
+        apiSecret: 'lk_secret_01234567890123456789',
+        sipAddress: '',
+      },
+      async (url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        lkCalls.push({ url: String(url), body });
+        if (String(url).endsWith('ListSIPOutboundTrunk')) {
+          return new Response(JSON.stringify({ items: [{ name: 'steelmoth-outbound', sip_trunk_id: 'ST_old_1' }] }), { status: 200 });
+        }
+        if (String(url).endsWith('CreateSIPOutboundTrunk')) {
+          return new Response(JSON.stringify({ sip_trunk_id: 'ST_new_42' }), { status: 200 });
+        }
+        if (String(url).endsWith('ListSIPInboundTrunk')) {
+          return new Response(JSON.stringify({ items: [] }), { status: 200 });
+        }
+        if (String(url).endsWith('CreateSIPInboundTrunk')) {
+          return new Response(JSON.stringify({ sip_trunk_id: 'ST_in_7' }), { status: 200 });
+        }
+        if (String(url).endsWith('ListSIPDispatchRule')) {
+          return new Response(JSON.stringify({ items: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    );
+
+    const origSync = lkClient.syncSipTrunks.bind(lkClient);
+    lkClient.syncSipTrunks = async (opts) => {
+      syncCalls.push(opts);
+      return origSync(opts);
+    };
+
+    const { server, closeAllTimers } = createBridgeServer({
+      config: {
+        sharedSecret: TEST_SECRET,
+        internalSecret: TEST_SECRET,
+        sipAddress: initial.sipAddress,
+        sipFromNumber: initial.sipFromNumber,
+        defaultCountryCode: initial.defaultCountryCode,
+        steelmothUrl: initial.steelmothUrl,
+        sttUrl: 'http://127.0.0.1:8000/v1/audio/transcriptions',
+        ttsProvider: initial.ttsProvider,
+        llmModel: initial.llmModel,
+        livekitConfigured: true,
+      },
+      runtimeSettings: initial,
+      configStore: store,
+      telephony: lkClient,
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TEST_SECRET}`,
+    };
+
+    try {
+      // Unauthenticated health probe succeeds for UI Detect and reports supportsRemoteConfig + unconfigured SIP
+      const hUnauth = await fetch(`${base}/health`);
+      assert.equal(hUnauth.status, 200);
+      const hUnauthJson = await hUnauth.json();
+      assert.equal(hUnauthJson.ok, true);
+      assert.equal(hUnauthJson.supportsRemoteConfig, true);
+      assert.equal(hUnauthJson.authenticated, false);
+      assert.equal(hUnauthJson.sipConfigured, false);
+      assert.equal(hUnauthJson.llmConfigured, false);
+
+      // GET /config requires Bearer auth
+      const cUnauth = await fetch(`${base}/config`);
+      assert.equal(cUnauth.status, 401);
+
+      // PUT /config saves SIP + LLM + TTS credentials, strips raw secrets from response, and provisions LiveKit trunks
+      const put1 = await fetch(`${base}/config`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          sipAddress: 'sip.example-carrier.test',
+          sipAuthUser: 'user123',
+          sipAuthPassword: 'super-secret-sip-password-9876',
+          sipFromNumber: '08 9000 1234',
+          sipTransport: 'udp',
+          defaultCountryCode: '+61',
+          steelmothUrl: 'http://127.0.0.1:4173',
+          llmBaseUrl: 'https://api.openai.com/v1',
+          llmApiKey: 'sk-test-key-4321',
+          llmModel: 'gpt-4o-mini',
+          ttsProvider: 'kokoro',
+          ttsVoice: 'af_heart',
+        }),
+      });
+      assert.equal(put1.status, 200);
+      const put1Json = await put1.json();
+      assert.equal(put1Json.ok, true);
+      assert.equal(put1Json.sipConfigured, true);
+      assert.equal(put1Json.sipTrunkProvisioned, true);
+      assert.equal(put1Json.sipTrunkId, 'ST_new_42');
+      assert.equal(put1Json.inboundTrunkId, 'ST_in_7');
+      assert.equal(put1Json.llmConfigured, true);
+      assert.equal(put1Json.config.sipAddress, 'sip.example-carrier.test');
+      assert.equal(put1Json.config.sipFromNumber, '+61890001234');
+      assert.equal(put1Json.config.hasSipPassword, true);
+      assert.equal(put1Json.config.sipPasswordLast4, '9876');
+      assert.equal(put1Json.config.hasLlmApiKey, true);
+      assert.equal(put1Json.config.llmApiKeyLast4, '4321');
+      assert.equal('sipAuthPassword' in put1Json.config, false);
+      assert.equal('llmApiKey' in put1Json.config, false);
+
+      // Verify LiveKit deleted old outbound trunk and created new outbound + inbound + dispatch rule
+      assert.equal(syncCalls.length, 1);
+      assert.equal(lkCalls.some((c) => c.url.endsWith('DeleteSIPTrunk') && c.body.sip_trunk_id === 'ST_old_1'), true);
+      assert.equal(lkCalls.some((c) => c.url.endsWith('CreateSIPOutboundTrunk') && c.body.trunk.auth_username === 'user123'), true);
+      assert.equal(lkCalls.some((c) => c.url.endsWith('CreateSIPInboundTrunk')), true);
+      assert.equal(lkCalls.some((c) => c.url.endsWith('CreateSIPDispatchRule')), true);
+
+      // Verify file persisted with 0600 permissions
+      const st = fs.statSync(cfgPath);
+      assert.equal(st.mode & 0o777, 0o600);
+
+      // Second PUT omitting passwords preserves existing secrets and skips redundant SIP trunk recreation
+      const put2 = await fetch(`${base}/config`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          llmModel: 'mercury-2',
+        }),
+      });
+      assert.equal(put2.status, 200);
+      const put2Json = await put2.json();
+      assert.equal(put2Json.config.llmModel, 'mercury-2');
+      assert.equal(put2Json.config.hasSipPassword, true);
+      assert.equal(put2Json.config.sipPasswordLast4, '9876');
+      assert.equal(put2Json.config.hasLlmApiKey, true);
+      assert.equal(put2Json.sipTrunkProvisioned, false);
+      assert.equal(syncCalls.length, 1);
+
+      // Reload from disk preserves secrets cleanly
+      const reloaded = store.load();
+      assert.equal(reloaded.sipAuthPassword, 'super-secret-sip-password-9876');
+      assert.equal(reloaded.llmApiKey, 'sk-test-key-4321');
+      assert.equal(reloaded.sipTrunkId, 'ST_new_42');
+
+      // Authenticated health now reports authenticated: true, sipConfigured: true, llmConfigured: true
+      const hAuth = await fetch(`${base}/health`, { headers: { Authorization: `Bearer ${TEST_SECRET}` } });
+      assert.equal(hAuth.status, 200);
+      const hAuthJson = await hAuth.json();
+      assert.equal(hAuthJson.authenticated, true);
+      assert.equal(hAuthJson.sipConfigured, true);
+      assert.equal(hAuthJson.sipTrunkReady, true);
+      assert.equal(hAuthJson.llmConfigured, true);
+
+      // Invalid config rejected cleanly
+      const badPatch = validateRuntimeConfigPatch({ sipAddress: 'bad host with spaces' }, reloaded);
+      assert.equal(badPatch.ok, false);
+    } finally {
+      closeAllTimers();
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

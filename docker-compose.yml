@@ -64,6 +64,10 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      BRIDGE_RUNTIME_CONFIG_PATH: /data/runtime-config.json
+    volumes:
+      - ./data:/data
     depends_on:
       - livekit
       - livekit-sip
@@ -77,6 +81,10 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      BRIDGE_RUNTIME_CONFIG_PATH: /data/runtime-config.json
+    volumes:
+      - ./data:/data:ro
     depends_on:
       - livekit
       - bridge-api

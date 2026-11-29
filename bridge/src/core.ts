@@ -5,12 +5,57 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-export const BRIDGE_VERSION = '0.1.0';
+export const BRIDGE_VERSION = '0.2.0';
 export const EMERGENCY_NUMBERS = new Set(['000', '112', '911', '999', '106', '111', '110', '119']);
 const DTMF_RE = /^[0-9*#wW]{1,24}$/;
 const LONG_DIGIT_RUN_RE = /\d{13,}/;
 
 export type CallStatus = 'queued' | 'ringing' | 'in_progress' | 'completed' | 'busy' | 'no_answer' | 'cancelled' | 'failed';
+export type SipTransport = 'udp' | 'tcp' | 'tls' | 'auto';
+export type TtsProvider = 'kokoro' | 'fish' | 'openai';
+
+export interface RuntimeBridgeSettings {
+  sipAddress: string;
+  sipAuthUser: string;
+  sipAuthPassword: string;
+  sipFromNumber: string;
+  sipTransport: SipTransport;
+  defaultCountryCode: string;
+  steelmothUrl: string;
+  llmBaseUrl: string;
+  llmApiKey: string;
+  llmModel: string;
+  ttsProvider: TtsProvider;
+  ttsVoice: string;
+  fishApiUrl: string;
+  fishApiKey: string;
+  fishReferenceId: string;
+  sipTrunkId: string;
+  updatedAt?: number;
+}
+
+export interface SanitizedBridgeSettings {
+  sipAddress: string;
+  sipAuthUser: string;
+  sipFromNumber: string;
+  sipTransport: SipTransport;
+  defaultCountryCode: string;
+  steelmothUrl: string;
+  llmBaseUrl: string;
+  llmModel: string;
+  ttsProvider: TtsProvider;
+  ttsVoice: string;
+  fishApiUrl: string;
+  fishReferenceId: string;
+  sipTrunkId: string;
+  hasSipPassword: boolean;
+  sipPasswordLast4: string | null;
+  hasLlmApiKey: boolean;
+  llmApiKeyLast4: string | null;
+  hasFishApiKey: boolean;
+  fishApiKeyLast4: string | null;
+  updatedAt?: number;
+}
 
 export interface TranscriptLine {
   role: 'agent' | 'callee' | 'system';
@@ -189,4 +234,179 @@ export function mintLiveKitJwt(
 export function buildSipTransferUri(toE164: string, sipAddress: string): string {
   const host = String(sipAddress || '').trim().replace(/^sips?:/i, '').split('/')[0];
   return host ? `sip:${toE164}@${host}` : `tel:${toE164}`;
+}
+
+function last4(secret: string): string | null {
+  const s = secret.trim();
+  return s.length >= 4 ? s.slice(-4) : null;
+}
+
+export function normalizeSipTransport(raw: unknown, fallback: SipTransport = 'udp'): SipTransport {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'udp' || s === 'tcp' || s === 'tls' || s === 'auto') return s;
+  return fallback;
+}
+
+export function normalizeTtsProvider(raw: unknown, fallback: TtsProvider = 'kokoro'): TtsProvider {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'kokoro' || s === 'fish' || s === 'openai') return s;
+  return fallback;
+}
+
+export function sanitizeRuntimeConfig(s: RuntimeBridgeSettings): SanitizedBridgeSettings {
+  return {
+    sipAddress: s.sipAddress,
+    sipAuthUser: s.sipAuthUser,
+    sipFromNumber: s.sipFromNumber,
+    sipTransport: s.sipTransport,
+    defaultCountryCode: s.defaultCountryCode,
+    steelmothUrl: s.steelmothUrl,
+    llmBaseUrl: s.llmBaseUrl,
+    llmModel: s.llmModel,
+    ttsProvider: s.ttsProvider,
+    ttsVoice: s.ttsVoice,
+    fishApiUrl: s.fishApiUrl,
+    fishReferenceId: s.fishReferenceId,
+    sipTrunkId: s.sipTrunkId,
+    hasSipPassword: Boolean(s.sipAuthPassword.trim()),
+    sipPasswordLast4: last4(s.sipAuthPassword),
+    hasLlmApiKey: Boolean(s.llmApiKey.trim()),
+    llmApiKeyLast4: last4(s.llmApiKey),
+    hasFishApiKey: Boolean(s.fishApiKey.trim()),
+    fishApiKeyLast4: last4(s.fishApiKey),
+    ...(s.updatedAt ? { updatedAt: s.updatedAt } : {}),
+  };
+}
+
+function isLocalLlmUrl(urlStr: string): boolean {
+  try {
+    const u = new URL(urlStr);
+    return isPrivateOrTailscaleHost(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isLlmReady(s: Pick<RuntimeBridgeSettings, 'llmBaseUrl' | 'llmApiKey'>): boolean {
+  if (!s.llmBaseUrl.trim()) return false;
+  if (s.llmApiKey.trim()) return true;
+  return isLocalLlmUrl(s.llmBaseUrl);
+}
+
+/**
+ * Validate and merge a remote configuration update sent by Steelmoth Settings UI (`PUT /config`).
+ * Blank write-only secrets (`sipAuthPassword`, `llmApiKey`, `fishApiKey`) preserve existing saved values.
+ */
+export function validateRuntimeConfigPatch(
+  raw: Record<string, unknown>,
+  current: RuntimeBridgeSettings,
+): { ok: true; value: RuntimeBridgeSettings; sipChanged: boolean } | { ok: false; error: string } {
+  const str = (key: string, fallback: string, maxLen = 256): string => {
+    if (!(key in raw) || raw[key] === undefined) return fallback;
+    return String(raw[key] ?? '').trim().slice(0, maxLen);
+  };
+
+  let defaultCountryCode = str('defaultCountryCode', current.defaultCountryCode || '+1', 8);
+  if (defaultCountryCode) {
+    if (!defaultCountryCode.startsWith('+')) defaultCountryCode = `+${defaultCountryCode}`;
+    if (!/^\+[1-9]\d{0,3}$/.test(defaultCountryCode)) {
+      return { ok: false, error: 'Default country code must look like +1, +44, or +61.' };
+    }
+  } else {
+    defaultCountryCode = '+1';
+  }
+
+  const sipAddressRaw = str('sipAddress', current.sipAddress, 180).replace(/^sips?:/i, '').replace(/\/+$/, '');
+  if (sipAddressRaw && !/^[a-zA-Z0-9._:\-[\]]+$/.test(sipAddressRaw)) {
+    return { ok: false, error: 'SIP server address must be a valid hostname or host:port.' };
+  }
+
+  const sipAuthUser = str('sipAuthUser', current.sipAuthUser, 128);
+  const incomingSipPass = typeof raw.sipAuthPassword === 'string' ? raw.sipAuthPassword.trim().slice(0, 256) : '';
+  const sipAuthPassword = raw.clearSipPassword === true ? '' : (incomingSipPass || current.sipAuthPassword);
+
+  const rawFrom = str('sipFromNumber', current.sipFromNumber, 32);
+  let sipFromNumber = '';
+  if (rawFrom) {
+    const n = normalizeE164(rawFrom, defaultCountryCode);
+    if (!n.ok) return { ok: false, error: `Invalid Caller ID: ${n.error}` };
+    sipFromNumber = n.e164;
+  }
+
+  const sipTransport = 'sipTransport' in raw && raw.sipTransport !== undefined
+    ? normalizeSipTransport(raw.sipTransport, current.sipTransport || 'udp')
+    : (current.sipTransport || 'udp');
+
+  const rawSteelmothUrl = str('steelmothUrl', current.steelmothUrl, 300).replace(/\/+$/, '');
+  if (rawSteelmothUrl) {
+    const wh = validateWebhookUrl(rawSteelmothUrl);
+    if (!wh.ok) return { ok: false, error: `Invalid Steelmoth URL: ${wh.error}` };
+  }
+
+  const llmBaseUrl = str('llmBaseUrl', current.llmBaseUrl || 'https://api.openai.com/v1', 300).replace(/\/+$/, '');
+  if (llmBaseUrl) {
+    try {
+      const u = new URL(llmBaseUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        return { ok: false, error: 'Voice LLM Base URL must start with https:// or http://.' };
+      }
+    } catch {
+      return { ok: false, error: 'Voice LLM Base URL must be a valid URL.' };
+    }
+  }
+
+  const incomingLlmKey = typeof raw.llmApiKey === 'string' ? raw.llmApiKey.trim().slice(0, 256) : '';
+  const llmApiKey = raw.clearLlmApiKey === true ? '' : (incomingLlmKey || current.llmApiKey);
+  const llmModel = str('llmModel', current.llmModel || 'gpt-4o-mini', 100) || 'gpt-4o-mini';
+
+  const ttsProvider = 'ttsProvider' in raw && raw.ttsProvider !== undefined
+    ? normalizeTtsProvider(raw.ttsProvider, current.ttsProvider || 'kokoro')
+    : (current.ttsProvider || 'kokoro');
+  const ttsVoice = str('ttsVoice', current.ttsVoice || 'af_heart', 80) || 'af_heart';
+
+  const fishApiUrl = str('fishApiUrl', current.fishApiUrl || 'https://api.fish.audio/v1/tts', 300);
+  if (fishApiUrl) {
+    try {
+      const u = new URL(fishApiUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        return { ok: false, error: 'Fish Audio API URL must start with https:// or http://.' };
+      }
+    } catch {
+      return { ok: false, error: 'Fish Audio API URL must be a valid URL.' };
+    }
+  }
+  const incomingFishKey = typeof raw.fishApiKey === 'string' ? raw.fishApiKey.trim().slice(0, 256) : '';
+  const fishApiKey = raw.clearFishApiKey === true ? '' : (incomingFishKey || current.fishApiKey);
+  const fishReferenceId = str('fishReferenceId', current.fishReferenceId, 128);
+
+  const sipChanged =
+    sipAddressRaw !== current.sipAddress ||
+    sipAuthUser !== current.sipAuthUser ||
+    sipAuthPassword !== current.sipAuthPassword ||
+    sipFromNumber !== current.sipFromNumber ||
+    sipTransport !== current.sipTransport ||
+    rawSteelmothUrl !== current.steelmothUrl ||
+    !current.sipTrunkId;
+
+  const value: RuntimeBridgeSettings = {
+    sipAddress: sipAddressRaw,
+    sipAuthUser,
+    sipAuthPassword,
+    sipFromNumber,
+    sipTransport,
+    defaultCountryCode,
+    steelmothUrl: rawSteelmothUrl,
+    llmBaseUrl,
+    llmApiKey,
+    llmModel,
+    ttsProvider,
+    ttsVoice,
+    fishApiUrl,
+    fishApiKey,
+    fishReferenceId,
+    sipTrunkId: sipChanged ? '' : current.sipTrunkId,
+    updatedAt: Date.now(),
+  };
+
+  return { ok: true, value, sipChanged };
 }

@@ -52,6 +52,22 @@ FISH_REFERENCE_ID = os.environ.get("FISH_REFERENCE_ID", "").strip()
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").strip()
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()
 LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini").strip()
+RUNTIME_CONFIG_PATH = os.environ.get("BRIDGE_RUNTIME_CONFIG_PATH", "/data/runtime-config.json").strip()
+
+
+def load_runtime_config() -> dict[str, Any]:
+    """Load UI-configured SIP & Voice AI overrides written by bridge-api (live, no restart needed)."""
+    if not RUNTIME_CONFIG_PATH:
+        return {}
+    try:
+        with open(RUNTIME_CONFIG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        log.warning("Could not read runtime config %s: %s", RUNTIME_CONFIG_PATH, exc)
+        return {}
 
 
 def _base_v1(url: str) -> str:
@@ -71,33 +87,44 @@ def build_stt() -> lk_openai.STT:
     )
 
 
-def build_llm(model_override: str | None = None) -> lk_openai.LLM:
+def build_llm(model_override: str | None = None, runtime: dict[str, Any] | None = None) -> lk_openai.LLM:
+    rt = runtime or {}
+    base_url = str(rt.get("llmBaseUrl") or LLM_BASE_URL).strip() or "https://api.openai.com/v1"
+    api_key = str(rt.get("llmApiKey") or LLM_API_KEY).strip() or "not-needed"
+    model = str(model_override or rt.get("llmModel") or LLM_MODEL).strip() or "gpt-4o-mini"
     return lk_openai.LLM(
-        model=(model_override or LLM_MODEL),
-        base_url=_base_v1(LLM_BASE_URL),
-        api_key=LLM_API_KEY or "not-needed",
+        model=model,
+        base_url=_base_v1(base_url),
+        api_key=api_key,
     )
 
 
-def build_tts() -> lk_openai.TTS:
+def build_tts(runtime: dict[str, Any] | None = None) -> lk_openai.TTS:
     """Pluggable OpenAI-compatible TTS: local CPU Kokoro (default), Fish Audio, or OpenAI."""
-    if TTS_PROVIDER == "fish":
+    rt = runtime or {}
+    provider = str(rt.get("ttsProvider") or TTS_PROVIDER).strip().lower() or "kokoro"
+    voice = str(rt.get("ttsVoice") or TTS_VOICE).strip() or "af_heart"
+    llm_key = str(rt.get("llmApiKey") or LLM_API_KEY).strip()
+    if provider == "fish":
+        fish_url = str(rt.get("fishApiUrl") or FISH_API_URL).strip() or "https://api.fish.audio/v1/tts"
+        fish_key = str(rt.get("fishApiKey") or FISH_API_KEY).strip()
+        fish_ref = str(rt.get("fishReferenceId") or FISH_REFERENCE_ID).strip()
         return lk_openai.TTS(
-            model=FISH_REFERENCE_ID or "speech-1.6",
-            voice=FISH_REFERENCE_ID or TTS_VOICE,
-            base_url=_base_v1(FISH_API_URL),
-            api_key=FISH_API_KEY or TTS_API_KEY or "not-needed",
+            model=fish_ref or "speech-1.6",
+            voice=fish_ref or voice,
+            base_url=_base_v1(fish_url),
+            api_key=fish_key or TTS_API_KEY or "not-needed",
         )
-    if TTS_PROVIDER == "openai":
+    if provider == "openai":
         return lk_openai.TTS(
             model=TTS_MODEL if TTS_MODEL != "kokoro" else "gpt-4o-mini-tts",
-            voice=TTS_VOICE if TTS_VOICE != "af_heart" else "alloy",
-            api_key=TTS_API_KEY or LLM_API_KEY,
+            voice=voice if voice != "af_heart" else "alloy",
+            api_key=TTS_API_KEY if TTS_API_KEY != "not-needed" else (llm_key or "not-needed"),
         )
     # Default: local CPU Kokoro ONNX (0 MB VRAM)
     return lk_openai.TTS(
         model=TTS_MODEL or "kokoro",
-        voice=TTS_VOICE or "af_heart",
+        voice=voice or "af_heart",
         base_url=_base_v1(TTS_URL),
         api_key=TTS_API_KEY or "not-needed",
     )
@@ -198,11 +225,12 @@ async def entrypoint(ctx: JobContext) -> None:
         except Exception as exc:
             log.warning("Failed to handle steelmoth.dtmf payload: %s", exc)
 
+    runtime = load_runtime_config()
     session = AgentSession(
         vad=silero.VAD.load(),
         stt=build_stt(),
-        llm=build_llm(voice_model),
-        tts=build_tts(),
+        llm=build_llm(voice_model, runtime),
+        tts=build_tts(runtime),
     )
 
     @session.on("conversation_item_added")
@@ -262,7 +290,7 @@ async def entrypoint(ctx: JobContext) -> None:
             {
                 "providerCallId": provider_call_id,
                 "from": caller_from,
-                "to": os.environ.get("SIP_FROM_NUMBER", ""),
+                "to": str(runtime.get("sipFromNumber") or os.environ.get("SIP_FROM_NUMBER", "")),
                 **({"dtmfPin": pin_str} if pin_str else {}),
                 **({"message": caller_msgs} if caller_msgs else {}),
             },

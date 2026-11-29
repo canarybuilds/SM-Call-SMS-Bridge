@@ -1,3 +1,4 @@
+import { FileRuntimeConfigStore } from './config-store.js';
 import { LiveKitTwirpClient } from './livekit.js';
 import { createBridgeServer } from './server.js';
 
@@ -8,35 +9,42 @@ const internalSecret = (process.env.BRIDGE_INTERNAL_SECRET || sharedSecret).trim
 const livekitHttpUrl = (process.env.LIVEKIT_HTTP_URL || 'http://127.0.0.1:7880').trim();
 const livekitApiKey = (process.env.LIVEKIT_API_KEY || 'steelmothlk').trim();
 const livekitApiSecret = (process.env.LIVEKIT_API_SECRET || '').trim();
-const sipAddress = (process.env.SIP_ADDRESS || '').trim();
-const sipFromNumber = (process.env.SIP_FROM_NUMBER || '').trim();
+const runtimeConfigPath = (process.env.BRIDGE_RUNTIME_CONFIG_PATH || '/data/runtime-config.json').trim();
+
+const configStore = new FileRuntimeConfigStore(runtimeConfigPath);
+const runtimeSettings = configStore.load();
 
 const telephony = new LiveKitTwirpClient({
   httpUrl: livekitHttpUrl,
   apiKey: livekitApiKey,
   apiSecret: livekitApiSecret,
-  sipAddress,
-  sipTrunkId: process.env.LIVEKIT_SIP_TRUNK_ID,
+  sipAddress: runtimeSettings.sipAddress,
+  sipTrunkId: runtimeSettings.sipTrunkId,
 });
 
 const { server, closeAllTimers } = createBridgeServer({
   config: {
     sharedSecret,
     internalSecret,
-    sipAddress,
-    sipFromNumber,
-    defaultCountryCode: (process.env.SIP_DEFAULT_COUNTRY_CODE || '+1').trim(),
-    steelmothUrl: (process.env.STEELMOTH_URL || '').trim(),
+    sipAddress: runtimeSettings.sipAddress,
+    sipFromNumber: runtimeSettings.sipFromNumber,
+    defaultCountryCode: runtimeSettings.defaultCountryCode,
+    steelmothUrl: runtimeSettings.steelmothUrl,
     sttUrl: (process.env.STT_URL || 'http://127.0.0.1:8000/v1/audio/transcriptions').trim(),
-    ttsProvider: (process.env.TTS_PROVIDER || 'kokoro').trim(),
-    llmModel: (process.env.LLM_MODEL || 'gpt-4o-mini').trim(),
+    ttsProvider: runtimeSettings.ttsProvider,
+    llmModel: runtimeSettings.llmModel,
     livekitConfigured: Boolean(livekitApiKey && livekitApiSecret),
   },
+  runtimeSettings,
+  configStore,
   telephony,
 });
 
 server.listen(port, host, () => {
-  console.log(`[steelmoth-voice-bridge] listening on http://${host}:${port} (SIP=${sipAddress || 'unconfigured'}, TTS=${process.env.TTS_PROVIDER || 'kokoro'})`);
+  console.log(
+    `[steelmoth-voice-bridge] listening on http://${host}:${port} ` +
+      `(SIP=${runtimeSettings.sipAddress || 'awaiting-ui-config'}, TTS=${runtimeSettings.ttsProvider})`,
+  );
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
