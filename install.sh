@@ -44,12 +44,23 @@ echo "  Steelmoth Voice Bridge — Optional Self-Hosted SIP Installer"
 echo "================================================================"
 echo ""
 
-# 1. Verify Docker + Compose
+# 1. Verify Docker + Compose (auto-use sudo if current user cannot access docker.sock)
 if ! command -v docker >/dev/null 2>&1; then
   echo "Error: Docker is required. Install Docker first: https://docs.docker.com/engine/install/" >&2
   exit 1
 fi
-if ! docker compose version >/dev/null 2>&1; then
+DOCKER_CMD=(docker)
+if ! docker info >/dev/null 2>&1; then
+  if command -v sudo >/dev/null 2>&1 && sudo docker info >/dev/null 2>&1; then
+    echo "Note: current user is not in the 'docker' group — using 'sudo docker' for Docker commands."
+    DOCKER_CMD=(sudo docker)
+  else
+    echo "Error: cannot connect to Docker daemon (unix:///var/run/docker.sock)." >&2
+    echo "Fix: add your user to the docker group ('sudo usermod -aG docker \$USER' and re-login) or run with sudo." >&2
+    exit 1
+  fi
+fi
+if ! "${DOCKER_CMD[@]}" compose version >/dev/null 2>&1; then
   echo "Error: Docker Compose v2 ('docker compose') is required." >&2
   exit 1
 fi
@@ -125,9 +136,9 @@ BRIDGE_SECRET_FINAL="$(grep -E '^BRIDGE_SHARED_SECRET=' .env | head -n1 | cut -d
 # 4. Build and start Docker services
 echo "[3/4] Starting Voice Bridge Docker services (first run downloads Whisper + Kokoro CPU models)..."
 if [ "${USE_GPU}" = "1" ]; then
-  docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+  "${DOCKER_CMD[@]}" compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 else
-  docker compose up -d --build
+  "${DOCKER_CMD[@]}" compose up -d --build
 fi
 
 # 5. Wait for bridge-api /health to respond
