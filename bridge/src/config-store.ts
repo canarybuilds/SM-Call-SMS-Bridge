@@ -12,6 +12,7 @@ import {
   normalizeTtsProvider,
   type RuntimeBridgeSettings,
 } from './core.js';
+import { normalizeAllowlist, normalizeSmsProvider } from './sms-core.js';
 
 export interface RuntimeConfigStore {
   load(): RuntimeBridgeSettings;
@@ -39,6 +40,14 @@ export function defaultSettingsFromEnv(env: NodeJS.ProcessEnv = process.env): Ru
     fishModel: normalizeFishModel(env.FISH_MODEL, 's2.1-pro'),
     fishReferenceId: (env.FISH_REFERENCE_ID || '').trim(),
     sipTrunkId: (env.LIVEKIT_SIP_TRUNK_ID || '').trim(),
+    smsProvider: normalizeSmsProvider(env.SMS_PROVIDER, ''),
+    smsFromNumber: (env.SMS_FROM_NUMBER || '').trim(),
+    smsAccountId: (env.SMS_ACCOUNT_ID || '').trim(),
+    smsApiKey: (env.SMS_API_KEY || '').trim(),
+    smsWebhookUrl: (env.SMS_WEBHOOK_URL || '').trim(),
+    smsAllowlist: normalizeAllowlist(env.SMS_ALLOWLIST || '', (env.SIP_DEFAULT_COUNTRY_CODE || '+1').trim() || '+1'),
+    smsDailyCap: Number.isFinite(Number(env.SMS_DAILY_CAP)) && env.SMS_DAILY_CAP ? Math.max(0, Math.round(Number(env.SMS_DAILY_CAP))) : 30,
+    smsRedactOtp: env.SMS_REDACT_OTP !== '0' && env.SMS_REDACT_OTP !== 'false',
   };
 }
 
@@ -79,6 +88,14 @@ export class FileRuntimeConfigStore implements RuntimeConfigStore {
         fishModel: normalizeFishModel(raw.fishModel, base.fishModel),
         fishReferenceId: pick('fishReferenceId', base.fishReferenceId),
         sipTrunkId: pick('sipTrunkId', base.sipTrunkId),
+        smsProvider: normalizeSmsProvider(raw.smsProvider, base.smsProvider),
+        smsFromNumber: pick('smsFromNumber', base.smsFromNumber),
+        smsAccountId: pick('smsAccountId', base.smsAccountId),
+        smsApiKey: pick('smsApiKey', base.smsApiKey),
+        smsWebhookUrl: pick('smsWebhookUrl', base.smsWebhookUrl),
+        smsAllowlist: Array.isArray(raw.smsAllowlist) ? normalizeAllowlist(raw.smsAllowlist, base.defaultCountryCode) : base.smsAllowlist,
+        smsDailyCap: typeof raw.smsDailyCap === 'number' && Number.isFinite(raw.smsDailyCap) ? raw.smsDailyCap : base.smsDailyCap,
+        smsRedactOtp: typeof raw.smsRedactOtp === 'boolean' ? raw.smsRedactOtp : base.smsRedactOtp,
         ...(typeof raw.trunkSchemaVersion === 'number' ? { trunkSchemaVersion: raw.trunkSchemaVersion } : {}),
         ...(typeof raw.updatedAt === 'number' ? { updatedAt: raw.updatedAt } : {}),
       };

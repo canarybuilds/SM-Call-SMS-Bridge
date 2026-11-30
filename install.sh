@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# Steelmoth Voice Bridge — One-Liner Installer & Host Setup
+# SM Call & SMS Bridge — One-Liner Installer & Host Setup (Steelmoth Official Plugin #1)
 #
 # Usage (public repo):
-#   curl -fsSL https://raw.githubusercontent.com/canarybuilds/Steelmoth-Voice-Bridge/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/canarybuilds/SM-Call-SMS-Bridge/main/install.sh | bash
 #
 # Usage (private repo via GitHub CLI):
-#   gh api repos/canarybuilds/Steelmoth-Voice-Bridge/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
+#   gh api repos/canarybuilds/SM-Call-SMS-Bridge/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
 #
 # Flags / env overrides:
 #   --yes | NONINTERACTIVE=1     Accept defaults without prompting
 #   --gpu | USE_GPU=1            Enable optional NVIDIA CUDA GPU compose overlay
-#   --dir <path>                 Install directory (default: $HOME/steelmoth-voice-bridge)
+#   --dir <path>                 Install directory (default: $HOME/sm-call-sms-bridge)
 #   --port <port>                Bridge HTTP port (default: 8090)
 #   BRIDGE_SHARED_SECRET=<hex>   Optional custom shared secret (auto-generated if omitted)
 
 set -euo pipefail
 
-REPO_SLUG="${STEELMOTH_BRIDGE_REPO:-canarybuilds/Steelmoth-Voice-Bridge}"
+REPO_SLUG="${STEELMOTH_BRIDGE_REPO:-canarybuilds/SM-Call-SMS-Bridge}"
 REPO_URL="${STEELMOTH_BRIDGE_URL:-https://github.com/${REPO_SLUG}.git}"
-INSTALL_DIR="${INSTALL_DIR:-$HOME/steelmoth-voice-bridge}"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/sm-call-sms-bridge}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 USE_GPU="${USE_GPU:-0}"
 BRIDGE_PORT_ARG="${BRIDGE_PORT:-}"
@@ -40,7 +40,7 @@ done
 
 echo ""
 echo "================================================================"
-echo "  Steelmoth Voice Bridge — Optional Self-Hosted SIP Installer"
+echo "  SM Call & SMS Bridge — Self-Hosted SIP Calls & SMS Installer"
 echo "================================================================"
 echo ""
 
@@ -157,9 +157,9 @@ LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 echo ""
 echo "================================================================"
 if [ "${HEALTHY}" = "1" ]; then
-  echo "  Steelmoth Voice Bridge is RUNNING and ready for setup!"
+  echo "  SM Call & SMS Bridge is RUNNING and ready for setup!"
 else
-  echo "  Steelmoth Voice Bridge started (still warming up models)."
+  echo "  SM Call & SMS Bridge started (still warming up models)."
   echo "  Check logs with: docker compose -f \"${TARGET_DIR}/docker-compose.yml\" logs -f"
 fi
 echo "================================================================"
@@ -168,12 +168,13 @@ echo "  Bridge URL (same host):  http://127.0.0.1:${BRIDGE_PORT_FINAL}"
 if [ -n "${LAN_IP}" ]; then
   echo "  Bridge URL (LAN host):   http://${LAN_IP}:${BRIDGE_PORT_FINAL}"
 fi
+echo "  MCP Endpoint (SMS):      http://127.0.0.1:${BRIDGE_PORT_FINAL}/mcp"
+echo "  Plugin Manifest:         http://127.0.0.1:${BRIDGE_PORT_FINAL}/plugin.json"
 echo "  Shared Secret:           ${BRIDGE_SECRET_FINAL}"
 echo ""
 echo "  Next steps in Steelmoth UI (no .env editing required):"
-echo "    1. Open Steelmoth -> Settings -> Your agents -> Calls"
-echo "    2. Expand 'Self-hosted SIP Voice Bridge (optional)'"
-echo "    3. Click 'Detect Voice Bridge' to unlock the SIP fields"
-echo "    4. Paste your Shared Secret + enter your SIP server, username,"
-echo "       password, Caller ID, and Voice AI settings, then click Save."
+echo "    1. Open Steelmoth -> Settings -> Connections -> Plugins"
+echo "    2. Find 'SM Call & SMS Bridge', enter the Bridge URL + Shared Secret,"
+echo "       click 'Detect', and click 'Install Plugin' (wires both Calls & SMS)."
+echo "    3. Or configure SIP details under Settings -> Connections -> Calls."
 echo ""

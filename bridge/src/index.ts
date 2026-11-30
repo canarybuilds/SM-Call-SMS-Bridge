@@ -2,6 +2,7 @@ import { FileRuntimeConfigStore } from './config-store.js';
 import { TRUNK_SCHEMA_VERSION } from './core.js';
 import { LiveKitTwirpClient } from './livekit.js';
 import { createBridgeServer } from './server.js';
+import { FileSmsStore } from './sms-core.js';
 
 const port = Number(process.env.BRIDGE_PORT || 8090);
 const host = process.env.BRIDGE_BIND || '0.0.0.0';
@@ -11,8 +12,10 @@ const livekitHttpUrl = (process.env.LIVEKIT_HTTP_URL || 'http://127.0.0.1:7880')
 const livekitApiKey = (process.env.LIVEKIT_API_KEY || 'steelmothlk').trim();
 const livekitApiSecret = (process.env.LIVEKIT_API_SECRET || '').trim();
 const runtimeConfigPath = (process.env.BRIDGE_RUNTIME_CONFIG_PATH || '/data/runtime-config.json').trim();
+const smsStorePath = (process.env.BRIDGE_SMS_STORE_PATH || '/data/sms-messages.json').trim();
 
 const configStore = new FileRuntimeConfigStore(runtimeConfigPath);
+const smsStore = new FileSmsStore(smsStorePath);
 const runtimeSettings = configStore.load();
 
 const telephony = new LiveKitTwirpClient({
@@ -39,13 +42,14 @@ const { server, markTrunkSynced, closeAllTimers } = createBridgeServer({
   },
   runtimeSettings,
   configStore,
+  smsStore,
   telephony,
 });
 
 server.listen(port, host, () => {
   console.log(
-    `[steelmoth-voice-bridge] listening on http://${host}:${port} ` +
-      `(SIP=${runtimeSettings.sipAddress || 'awaiting-ui-config'}, TTS=${runtimeSettings.ttsProvider})`,
+    `[sm-call-sms-bridge] listening on http://${host}:${port} ` +
+      `(SIP=${runtimeSettings.sipAddress || 'awaiting-ui-config'}, SMS=${runtimeSettings.smsProvider || 'off'}, TTS=${runtimeSettings.ttsProvider})`,
   );
 
   // Auto-upgrade existing LiveKit SIP trunks in the background when bridge trunk schema updates.

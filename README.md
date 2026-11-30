@@ -1,8 +1,8 @@
-# Steelmoth Voice Bridge (Optional Self-Hosted SIP Sidecar)
+# SM Call & SMS Bridge (Steelmoth Official Plugin #1)
 
-Optional, **100% standalone companion repository** for [Steelmoth](https://github.com/canarybuilds/steelmoth) that connects any standard **RFC 3261 SIP trunk** (any carrier, any country) to Steelmoth’s `open_bridge` v1 & v2 calling contract — using a **CPU-only (0 MB VRAM)** voice stack by default.
+Optional, **100% standalone companion plugin** for [Steelmoth](https://github.com/canarybuilds/steelmoth) that connects any standard **RFC 3261 SIP trunk** (any carrier, any country) AND **BYO-carrier SMS** (Twilio, Telnyx, or Generic Webhook) to Steelmoth — using a **CPU-only (0 MB VRAM)** voice stack by default, plus a built-in **Streamable HTTP MCP** server (`/mcp`) and Steelmoth Plugin Manifest (`/plugin.json`).
 
-> **Zero dependency boundary:** Steelmoth itself works out of the box with cloud voice/telephony (Vapi, Telnyx, Twilio, xAI, OpenAI) and never depends on this repo. Install this sidecar only if you want **Bring-Your-Own SIP trunking** or self-hosted CPU STT/TTS.
+> **Zero dependency boundary:** Steelmoth itself works out of the box with cloud voice/telephony (Fish Audio, ElevenLabs, Vapi, Telnyx, Twilio, xAI, OpenAI) and never depends on this repo. Install this plugin when you want **Bring-Your-Own SIP trunking**, self-hosted CPU STT/TTS, or **agent SMS send/receive**.
 
 ---
 
@@ -27,22 +27,20 @@ Optional, **100% standalone companion repository** for [Steelmoth](https://githu
 On any Linux host with Docker installed:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/canarybuilds/Steelmoth-Voice-Bridge/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/canarybuilds/SM-Call-SMS-Bridge/main/install.sh | bash
 ```
 
 *(If this repository is private on GitHub, run with `gh` CLI instead:)*
 ```bash
-gh api repos/canarybuilds/Steelmoth-Voice-Bridge/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
+gh api repos/canarybuilds/SM-Call-SMS-Bridge/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
 ```
 
 The installer handles all host setup automatically (generates secrets, renders LiveKit configs, starts Docker, waits for `/health`) and prints your **Bridge URL** and **Shared Secret** at the end. **You do not need to edit `.env` or run trunk scripts manually.**
 
-### 2. Detect and enter your SIP credentials inside Steelmoth
-1. Open **Steelmoth → Settings → Your agents → Calls**.
-2. Expand **Self-hosted SIP Voice Bridge (optional)** (collapsed by default).
-3. Click **Detect Voice Bridge** — Steelmoth detects the running bridge and automatically enables all SIP and voice fields.
-4. Paste the **Shared Secret** printed by the installer, enter your **SIP server, SIP username, SIP password, Caller ID, country code, and Voice AI settings**, and click **Save & activate SIP bridge**.
-5. Steelmoth pushes your credentials securely over Bearer auth to the bridge, which persists them (`chmod 600`) and automatically provisions your LiveKit SIP trunk.
+### 2. Connect in Steelmoth Plugins (Calls + SMS)
+1. Open **Steelmoth → Settings → Connections → Plugins**.
+2. Find **SM Call & SMS Bridge**, paste your **Bridge URL** and **Shared Secret**, click **Detect**, and click **Install Plugin** (automatically wires both Calls and the `/mcp` SMS tools: `sms_status`, `sms_list_messages`, `sms_read_thread`, and `sms_send` with unconditional approval).
+3. Configure SIP credentials and optional Twilio/Telnyx/Webhook SMS settings directly in Steelmoth Settings.
 
 *(Optional: you can still pass `--yes`, `--gpu`, `--port <port>`, or configure `.env` + `node scripts/setup-sip-trunks.mjs` directly for headless/IaC deployments.)*
 

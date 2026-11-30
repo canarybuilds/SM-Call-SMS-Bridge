@@ -34,6 +34,15 @@ import {
 } from './core.js';
 import type { RuntimeConfigStore } from './config-store.js';
 import type { LiveKitTelephony } from './livekit.js';
+import { buildPluginManifest, executeSmsSend, handleMcpJsonRpc } from './mcp.js';
+import {
+  isSmsConfigured,
+  MemorySmsStore,
+  parseInboundSmsWebhook,
+  verifyTwilioSignature,
+  type SmsMessageRecord,
+  type SmsStore,
+} from './sms-core.js';
 
 export interface BridgeConfig {
   sharedSecret: string;
@@ -67,7 +76,7 @@ interface CallRecord {
 
 const FINAL_STATUSES = new Set<CallStatus>(['completed', 'busy', 'no_answer', 'cancelled', 'failed']);
 
-async function readJsonBody(req: IncomingMessage, maxBytes = 256 * 1024): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage, maxBytes = 256 * 1024): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -76,7 +85,11 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 256 * 1024): Promis
     if (total > maxBytes) throw new Error('Request body too large');
     chunks.push(b);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 256 * 1024): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req, maxBytes)).trim();
   if (!raw) return {};
   const parsed = JSON.parse(raw);
   return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
@@ -96,16 +109,19 @@ export function createBridgeServer(opts: {
   telephony: LiveKitTelephony;
   runtimeSettings?: RuntimeBridgeSettings;
   configStore?: RuntimeConfigStore;
+  smsStore?: SmsStore;
   fetchImpl?: typeof fetch;
 }): {
   server: http.Server;
   calls: Map<string, CallRecord>;
+  smsStore: SmsStore;
   getRuntimeSettings: () => RuntimeBridgeSettings;
   markTrunkSynced: (trunkId: string, schemaVersion: number) => void;
   closeAllTimers: () => void;
 } {
   const { config, telephony, configStore } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const smsStore: SmsStore = opts.smsStore ?? new MemorySmsStore();
   const calls = new Map<string, CallRecord>();
   let runtime: RuntimeBridgeSettings = opts.runtimeSettings
     ? { ...opts.runtimeSettings }
@@ -128,6 +144,14 @@ export function createBridgeServer(opts: {
         fishModel: 's2.1-pro',
         fishReferenceId: '',
         sipTrunkId: '',
+        smsProvider: '',
+        smsFromNumber: '',
+        smsAccountId: '',
+        smsApiKey: '',
+        smsWebhookUrl: '',
+        smsAllowlist: [],
+        smsDailyCap: 30,
+        smsRedactOtp: true,
       };
 
   function syncRuntimeToConfig(): void {
@@ -201,6 +225,12 @@ export function createBridgeServer(opts: {
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
 
     try {
+      // 0. Public read-only Steelmoth Plugin Manifest
+      if (method === 'GET' && path === '/plugin.json') {
+        sendJson(res, 200, buildPluginManifest());
+        return;
+      }
+
       // 1. Read-only health check (never dials)
       if (method === 'GET' && path === '/health') {
         if (config.sharedSecret && authHeader && !verifyBearerToken(authHeader, config.sharedSecret)) {
@@ -211,7 +241,8 @@ export function createBridgeServer(opts: {
         const activeCount = [...calls.values()].filter((c) => !FINAL_STATUSES.has(c.status)).length;
         sendJson(res, 200, {
           ok: true,
-          service: 'steelmoth-voice-bridge',
+          service: 'sm-call-sms-bridge',
+          legacyService: 'steelmoth-voice-bridge',
           version: BRIDGE_VERSION,
           protocol: 'open_bridge_v2',
           supportsRemoteConfig: true,
@@ -219,6 +250,9 @@ export function createBridgeServer(opts: {
           authenticated,
           sipConfigured: Boolean(runtime.sipAddress && runtime.sipFromNumber),
           sipTrunkReady: Boolean(runtime.sipTrunkId),
+          smsConfigured: isSmsConfigured(runtime),
+          smsProvider: runtime.smsProvider || null,
+          mcpReady: true,
           livekitConfigured: config.livekitConfigured,
           llmConfigured: isLlmReady(runtime),
           sttUrl: config.sttUrl,
@@ -226,6 +260,47 @@ export function createBridgeServer(opts: {
           llmModel: config.llmModel,
           activeCalls: activeCount,
         });
+        return;
+      }
+
+      // 1b. Inbound carrier SMS webhooks (Twilio / Telnyx / Generic Webhook)
+      if (method === 'POST' && path.startsWith('/sms/webhook/')) {
+        const provider = decodeURIComponent(path.slice('/sms/webhook/'.length)).toLowerCase();
+        const rawBody = await readRawBody(req);
+        const ct = String(req.headers['content-type'] ?? '');
+        if (provider === 'twilio' && runtime.smsProvider === 'twilio' && runtime.smsApiKey) {
+          const sig = typeof req.headers['x-twilio-signature'] === 'string' ? req.headers['x-twilio-signature'] : undefined;
+          const proto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'] : 'https';
+          const hostHdr = String(req.headers.host ?? '');
+          const fullUrl = `${proto}://${hostHdr}${req.url || ''}`;
+          const params: Record<string, string> = {};
+          for (const [k, v] of new URLSearchParams(rawBody)) params[k] = v;
+          if (sig && !verifyTwilioSignature(runtime.smsApiKey, fullUrl, params, sig)) {
+            sendJson(res, 401, { ok: false, error: 'Invalid Twilio webhook signature' });
+            return;
+          }
+        } else if (provider === 'webhook' && runtime.smsApiKey && !verifyBearerToken(authHeader, runtime.smsApiKey)) {
+          sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+          return;
+        }
+        const parsed = parseInboundSmsWebhook(provider, rawBody, ct);
+        if (!parsed) {
+          sendJson(res, 400, { ok: false, error: 'Could not parse inbound SMS payload' });
+          return;
+        }
+        const rec: SmsMessageRecord = {
+          id: `sms_${crypto.randomBytes(6).toString('hex')}`,
+          direction: 'inbound',
+          provider: (provider === 'twilio' || provider === 'telnyx' || provider === 'webhook') ? provider : (runtime.smsProvider || 'webhook'),
+          from: parsed.from,
+          to: parsed.to || runtime.smsFromNumber,
+          body: parsed.body.slice(0, 1600),
+          status: 'received',
+          ...(parsed.providerMessageId ? { providerMessageId: parsed.providerMessageId } : {}),
+          createdAt: Date.now(),
+        };
+        smsStore.append(rec);
+        sendJson(res, 200, { ok: true, id: rec.id });
         return;
       }
 
@@ -369,6 +444,67 @@ export function createBridgeServer(opts: {
           sipTrunkProvisioned,
           llmConfigured: isLlmReady(runtime),
         });
+        return;
+      }
+
+      // 3c. Streamable HTTP MCP endpoint (/mcp) for Steelmoth Plugin & Custom Connector integration
+      if (path === '/mcp') {
+        if (method === 'DELETE') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const existingSid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'] : '';
+        const out = await handleMcpJsonRpc(body, {
+          getRuntime: () => runtime,
+          smsStore,
+          fetchImpl,
+          sessionId: existingSid,
+        });
+        const hdrs: Record<string, string> = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        };
+        if (out.sessionId) hdrs['Mcp-Session-Id'] = out.sessionId;
+        if (out.status === 202 || !out.payload) {
+          res.writeHead(202, hdrs);
+          res.end();
+          return;
+        }
+        res.writeHead(out.status, hdrs);
+        res.end(JSON.stringify(out.payload));
+        return;
+      }
+
+      // 3d. Direct REST SMS endpoints (Bearer auth)
+      if (method === 'GET' && path === '/sms/messages') {
+        const limit = Number(url.searchParams.get('limit') || 30);
+        const peer = url.searchParams.get('peer') || undefined;
+        const dirParam = url.searchParams.get('direction');
+        const direction = dirParam === 'inbound' || dirParam === 'outbound' ? dirParam : undefined;
+        sendJson(res, 200, {
+          ok: true,
+          configured: isSmsConfigured(runtime),
+          provider: runtime.smsProvider || null,
+          fromNumber: runtime.smsFromNumber || null,
+          messages: smsStore.list({ limit, peer, direction }),
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/sms/send') {
+        const body = await readJsonBody(req);
+        const sent = await executeSmsSend(body, runtime, smsStore, fetchImpl);
+        if (!sent.ok) {
+          sendJson(res, 400, { ok: false, error: sent.error });
+          return;
+        }
+        sendJson(res, 200, { ok: true, message: sent.message });
         return;
       }
 
@@ -554,6 +690,7 @@ export function createBridgeServer(opts: {
   return {
     server,
     calls,
+    smsStore,
     getRuntimeSettings: () => ({ ...runtime }),
     markTrunkSynced: (trunkId: string, schemaVersion: number) => {
       runtime.sipTrunkId = trunkId;

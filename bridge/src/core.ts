@@ -5,7 +5,14 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-export const BRIDGE_VERSION = '0.3.0';
+import {
+  normalizeAllowlist,
+  normalizeSmsProvider,
+  type SmsProviderId,
+  type SmsRuntimeSettings,
+} from './sms-core.js';
+
+export const BRIDGE_VERSION = '0.4.0';
 export const TRUNK_SCHEMA_VERSION = 3;
 export const EMERGENCY_NUMBERS = new Set(['000', '112', '911', '999', '106', '111', '110', '119']);
 const DTMF_RE = /^[0-9*#wW]{1,24}$/;
@@ -18,11 +25,11 @@ const E164_WHOLESALE_CARRIER_RE = /(?:^|\.)(?:telnyx|twilio|plivo|vonage|nexmo|b
 export type CallStatus = 'queued' | 'ringing' | 'in_progress' | 'completed' | 'busy' | 'no_answer' | 'cancelled' | 'failed';
 export type SipTransport = 'udp' | 'tcp' | 'tls' | 'auto';
 export type SipDialFormat = 'auto' | 'e164' | 'national' | 'digits';
-export type SttProvider = 'whisper' | 'fish';
-export type TtsProvider = 'kokoro' | 'fish' | 'openai';
+export type SttProvider = 'whisper' | 'fish' | 'elevenlabs';
+export type TtsProvider = 'kokoro' | 'fish' | 'openai' | 'elevenlabs';
 export type FishTtsModel = 's2.1-pro' | 's2-pro' | 's1' | 'drama-3';
 
-export interface RuntimeBridgeSettings {
+export interface RuntimeBridgeSettings extends SmsRuntimeSettings {
   sipAddress: string;
   sipAuthUser: string;
   sipAuthPassword: string;
@@ -69,6 +76,15 @@ export interface SanitizedBridgeSettings {
   llmApiKeyLast4: string | null;
   hasFishApiKey: boolean;
   fishApiKeyLast4: string | null;
+  smsProvider: SmsProviderId;
+  smsFromNumber: string;
+  smsAccountId: string;
+  smsWebhookUrl: string;
+  smsAllowlist: string[];
+  smsDailyCap: number;
+  smsRedactOtp: boolean;
+  hasSmsApiKey: boolean;
+  smsApiKeyLast4: string | null;
   updatedAt?: number;
 }
 
@@ -310,13 +326,13 @@ export function normalizeSipTransport(raw: unknown, fallback: SipTransport = 'ud
 
 export function normalizeSttProvider(raw: unknown, fallback: SttProvider = 'whisper'): SttProvider {
   const s = String(raw ?? '').trim().toLowerCase();
-  if (s === 'whisper' || s === 'fish') return s;
+  if (s === 'whisper' || s === 'fish' || s === 'elevenlabs') return s;
   return fallback;
 }
 
 export function normalizeTtsProvider(raw: unknown, fallback: TtsProvider = 'kokoro'): TtsProvider {
   const s = String(raw ?? '').trim().toLowerCase();
-  if (s === 'kokoro' || s === 'fish' || s === 'openai') return s;
+  if (s === 'kokoro' || s === 'fish' || s === 'openai' || s === 'elevenlabs') return s;
   return fallback;
 }
 
@@ -350,6 +366,15 @@ export function sanitizeRuntimeConfig(s: RuntimeBridgeSettings): SanitizedBridge
     llmApiKeyLast4: last4(s.llmApiKey),
     hasFishApiKey: Boolean(s.fishApiKey.trim()),
     fishApiKeyLast4: last4(s.fishApiKey),
+    smsProvider: s.smsProvider || '',
+    smsFromNumber: s.smsFromNumber || '',
+    smsAccountId: s.smsAccountId || '',
+    smsWebhookUrl: s.smsWebhookUrl || '',
+    smsAllowlist: Array.isArray(s.smsAllowlist) ? s.smsAllowlist : [],
+    smsDailyCap: Number.isFinite(s.smsDailyCap) ? s.smsDailyCap : 30,
+    smsRedactOtp: s.smsRedactOtp !== false,
+    hasSmsApiKey: Boolean((s.smsApiKey || '').trim()),
+    smsApiKeyLast4: last4(s.smsApiKey || ''),
     ...(s.updatedAt ? { updatedAt: s.updatedAt } : {}),
   };
 }
@@ -465,6 +490,31 @@ export function validateRuntimeConfigPatch(
     ? normalizeSipDialFormat(raw.sipDialFormat, current.sipDialFormat || 'auto')
     : (current.sipDialFormat || 'auto');
 
+  const smsProvider = 'smsProvider' in raw && raw.smsProvider !== undefined
+    ? normalizeSmsProvider(raw.smsProvider, current.smsProvider || '')
+    : (current.smsProvider || '');
+  const rawSmsFrom = str('smsFromNumber', current.smsFromNumber || '', 32);
+  let smsFromNumber = '';
+  if (rawSmsFrom) {
+    const n = normalizeE164(rawSmsFrom, defaultCountryCode);
+    if (!n.ok) return { ok: false, error: `Invalid SMS From Number: ${n.error}` };
+    smsFromNumber = n.e164;
+  }
+  const smsAccountId = str('smsAccountId', current.smsAccountId || '', 128);
+  const incomingSmsKey = typeof raw.smsApiKey === 'string' ? raw.smsApiKey.trim().slice(0, 256) : '';
+  const smsApiKey = raw.clearSmsApiKey === true ? '' : (incomingSmsKey || current.smsApiKey || '');
+  const smsWebhookUrl = str('smsWebhookUrl', current.smsWebhookUrl || '', 300);
+  if (smsWebhookUrl) {
+    const wh = validateWebhookUrl(smsWebhookUrl);
+    if (!wh.ok) return { ok: false, error: `Invalid SMS Webhook URL: ${wh.error}` };
+  }
+  const smsAllowlist = 'smsAllowlist' in raw && raw.smsAllowlist !== undefined
+    ? normalizeAllowlist(raw.smsAllowlist, defaultCountryCode)
+    : (Array.isArray(current.smsAllowlist) ? current.smsAllowlist : []);
+  const capRaw = 'smsDailyCap' in raw && raw.smsDailyCap !== undefined ? Number(raw.smsDailyCap) : (current.smsDailyCap ?? 30);
+  const smsDailyCap = Number.isFinite(capRaw) ? Math.max(0, Math.min(500, Math.round(capRaw))) : 30;
+  const smsRedactOtp = typeof raw.smsRedactOtp === 'boolean' ? raw.smsRedactOtp : (current.smsRedactOtp !== false);
+
   const sipChanged =
     sipAddressRaw !== current.sipAddress ||
     sipAuthUser !== current.sipAuthUser ||
@@ -495,6 +545,14 @@ export function validateRuntimeConfigPatch(
     fishReferenceId,
     sipTrunkId: sipChanged ? '' : current.sipTrunkId,
     trunkSchemaVersion: sipChanged ? 0 : current.trunkSchemaVersion,
+    smsProvider,
+    smsFromNumber,
+    smsAccountId,
+    smsApiKey,
+    smsWebhookUrl,
+    smsAllowlist,
+    smsDailyCap,
+    smsRedactOtp,
     updatedAt: Date.now(),
   };
 
