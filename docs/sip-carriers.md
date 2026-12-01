@@ -1,6 +1,6 @@
 # Generic RFC 3261 SIP Carrier Examples
 
-`steelmoth-voice-bridge` is carrier-agnostic. Any SIP trunk that supports standard RFC 3261 registration/auth or IP authentication works by setting six environment variables in `.env` and running `node scripts/setup-sip-trunks.mjs`.
+**SM Call & SMS Bridge** is carrier-agnostic. Any SIP trunk that supports standard RFC 3261 registration/auth or IP authentication works by configuring SIP settings in **Steelmoth → Settings → Connections → Calls** (recommended), or by setting six environment variables in `.env` and running `node scripts/setup-sip-trunks.mjs`.
 
 > Keep all credentials in `chmod 600 .env` on the bridge host. Never commit personal numbers or SIP passwords.
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# SM Call & SMS Bridge — One-Liner Installer & Host Setup (Steelmoth Official Plugin #1)
+# SM Call & SMS Bridge — One-Liner Installer & Host Setup for Steelmoth
 #
-# Usage (public repo):
+# Usage:
 #   curl -fsSL https://raw.githubusercontent.com/canarybuilds/SM-Call-SMS-Bridge/main/install.sh | bash
 #
-# Usage (private repo via GitHub CLI):
+# Usage (via GitHub CLI):
 #   gh api repos/canarybuilds/SM-Call-SMS-Bridge/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
 #
 # Flags / env overrides:

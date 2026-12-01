@@ -5,6 +5,14 @@
   "license": "MIT",
   "type": "module",
   "description": "Zero-dependency SM Call & SMS Bridge — self-hosted SIP voice calling (LiveKit SIP) + BYO-carrier SMS + Streamable HTTP MCP plugin for Steelmoth.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/canarybuilds/SM-Call-SMS-Bridge.git"
+  },
+  "homepage": "https://github.com/canarybuilds/SM-Call-SMS-Bridge#readme",
+  "bugs": {
+    "url": "https://github.com/canarybuilds/SM-Call-SMS-Bridge/issues"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
